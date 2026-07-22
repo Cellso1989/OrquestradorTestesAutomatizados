@@ -6,7 +6,7 @@ nenhum projeto: aponte-a via "Procurar…" — ela lembra o último projeto usad
 
 Recursos:
   - Atualizar o PHPSESSID (grava em cypress.env.json) — a sessão expira ~30 min.
-  - Listar os specs com status (Passou / Falhou / Skip / Executando).
+  - Listar os specs com status (OK / NOK / Skip / Executando).
   - Play (selecionados), Play tudo, Parar.
   - Log ao vivo da saída do Cypress.
   - Roda SPEC A SPEC (com timeout por spec) para um travamento não derrubar o resto.
@@ -16,12 +16,14 @@ instaladas (node_modules com cypress). Não instala nada.
 
 Uso: python runner_gui.py   (ou dê duplo clique / use run_gui.bat)
 """
+import glob
 import json
 import logging
 import math
 import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -42,6 +44,13 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PASTA_BUSCA_PADRAO = os.path.normpath(os.path.join(SCRIPT_DIR, ".."))
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".automacao_runner_config.json")
 LOCK_FILE = os.path.join(os.path.expanduser("~"), ".automacao_runner.lock")
+# Pasta onde as evidências (prints) ficam arquivadas — fora do repositório
+# Cypress, direto em Downloads, organizada por projeto e depois por data.
+PASTA_EVIDENCIAS_BASE = os.path.join(
+    os.path.expanduser("~"), "Downloads", "Automacao Runner - Evidencias")
+# Pasta padrão do projeto com o skill /jira-automate (usada só como sugestão
+# inicial — o usuário pode trocar no botão de pasta (ícone), ver _trocar_pasta_jira).
+PASTA_JIRA_PADRAO = os.path.normpath(os.path.join(PASTA_BUSCA_PADRAO, "AutomaçãoSebrae_Homolog"))
 
 # Log de diagnóstico (erros engolidos antigamente por "except: pass" agora
 # ficam aqui) — não aparece na UI, só serve para investigar problemas depois.
@@ -63,30 +72,66 @@ def _eh_projeto_cypress(pasta):
     return tem_config and tem_e2e
 
 
-def _carregar_ultimo_projeto():
-    """Lê o último projeto usado (CONFIG_FILE). Só retorna se ainda for válido —
-    evita abrir apontando para uma pasta movida/apagada."""
+def _ler_config():
+    """Lê o CONFIG_FILE inteiro (último projeto, tema, etc.). {} se não existir
+    ou estiver corrompido — nunca derruba a GUI por causa de um config ruim."""
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            caminho = json.load(f).get("ultimo_projeto")
+            return json.load(f)
     except FileNotFoundError:
-        return None
+        return {}
     except Exception:
         logger.warning("Não consegui ler %s", CONFIG_FILE, exc_info=True)
-        return None
+        return {}
+
+
+def _gravar_config(**atualizacoes):
+    """Atualiza só as chaves passadas, preservando o resto do CONFIG_FILE
+    (ex.: salvar o tema não pode apagar o último projeto lembrado)."""
+    dados = _ler_config()
+    dados.update(atualizacoes)
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(dados, f, indent=2, ensure_ascii=False)
+    except Exception:
+        # Não é crítico (só perde a preferência), mas registra para dar pra
+        # diagnosticar problemas de permissão/disco depois.
+        logger.warning("Não consegui gravar %s", CONFIG_FILE, exc_info=True)
+
+
+def _carregar_ultimo_projeto():
+    """Lê o último projeto usado. Só retorna se ainda for válido — evita abrir
+    apontando para uma pasta movida/apagada."""
+    caminho = _ler_config().get("ultimo_projeto")
     if caminho and _eh_projeto_cypress(caminho):
         return os.path.normpath(caminho)
     return None
 
 
 def _salvar_ultimo_projeto(caminho):
-    try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump({"ultimo_projeto": caminho}, f, indent=2, ensure_ascii=False)
-    except Exception:
-        # Não é crítico (só perde a memória do último projeto), mas registra
-        # para dar pra diagnosticar problemas de permissão/disco depois.
-        logger.warning("Não consegui gravar %s", CONFIG_FILE, exc_info=True)
+    _gravar_config(ultimo_projeto=caminho)
+
+
+def _carregar_pasta_jira():
+    """Lê a pasta configurada para o botão 'Automation' (projeto que tem
+    o skill .claude/skills/jira-automate). Só retorna se a pasta ainda
+    existir — evita apontar para algo movido/apagado."""
+    caminho = _ler_config().get("pasta_jira")
+    if caminho and os.path.isdir(caminho):
+        return os.path.normpath(caminho)
+    return None
+
+
+def _salvar_pasta_jira(caminho):
+    _gravar_config(pasta_jira=caminho)
+
+
+def _carregar_tema_escuro():
+    return bool(_ler_config().get("tema_escuro", False))
+
+
+def _salvar_tema_escuro(valor):
+    _gravar_config(tema_escuro=bool(valor))
 
 
 class Projeto:
@@ -110,6 +155,12 @@ class Projeto:
         self.e2e_dir = os.path.join(caminho, "cypress", "e2e")
         self.cypress_cmd = os.path.join(caminho, "node_modules", ".bin", "cypress.cmd")
 
+    def limpar(self):
+        self.dir = None
+        self.env_file = None
+        self.e2e_dir = None
+        self.cypress_cmd = None
+
 
 # Projeto de automação (Cypress) atual. dir None = nenhum projeto lembrado/
 # válido ainda; a GUI pede pra selecionar um ao abrir (ver RunnerApp.__init__).
@@ -118,52 +169,128 @@ _ultimo_projeto = _carregar_ultimo_projeto()
 if _ultimo_projeto:
     projeto.carregar(_ultimo_projeto)
 SPEC_TIMEOUT_S = 300  # timeout por spec (evita travar a fila inteira)
+JIRA_TIMEOUT_S = 900  # timeout da busca do Jira (o Claude Code lê e escreve
+                       # rascunhos de teste — pode levar mais que 1 spec)
 MAX_LOG_LINHAS = 5000  # teto de linhas do log na UI (evita crescer sem limite)
 
-# Paleta — FUNDO CINZA BEM CLARO + BOTÕES CINZA (letras brancas), com LOG PRETO.
-PALETA = {
-    "bg": "#f1f3f5",          # fundo geral (cinza bem claro)
-    "surface": "#ffffff",     # superfícies (cards, tabela, campos) — branco
-    "header": "#e9ecef",      # faixa do cabeçalho (cinza claro)
+# Itens que compõem um projeto pronto pro /jira-automate rodar de verdade
+# (não só o skill): o script que busca no Jira, e a estrutura Cypress que
+# ele usa como referência de estilo pra escrever os rascunhos.
+ITENS_PROJETO_JIRA = (
+    os.path.join(".claude", "skills", "jira-automate"),
+    os.path.join("scripts", "jira-fetch-tasks.js"),
+    os.path.join("cypress", "support"),
+    os.path.join("cypress", "e2e"),
+    "cypress.config.js",
+    "package.json",
+)
+# Nunca copiar: segredos (sessão/credenciais), dependências e artefatos
+# gerados — pesados e/ou específicos da máquina/execução de origem.
+IGNORAR_COPIA_CYPRESS = shutil.ignore_patterns(
+    "node_modules", ".git", "screenshots", "videos", "downloads",
+    "cypress.env.json", "*.log")
+
+# Paleta CLARA — FUNDO CINZA BEM CLARINHO + CARDS BRANCOS, com LOG PRETO. Só
+# o botão de destaque (Play) tem cor sólida — o resto usa o padrão outline do
+# RoundedButton (ver classe).
+PALETA_CLARA = {
+    "bg": "#f7f7f5",          # fundo geral (cinza bem clarinho, quente)
+    "surface": "#ffffff",     # cards (tabela, log, evidência) — branco puro
+    "header": "#efefec",      # faixa do cabeçalho (mesma família do fundo)
     "header_txt": "#212529",  # texto escuro sobre o cabeçalho claro
-    "azul": "#6c757d",        # acento (hover de cabeçalho, etc.) — CINZA
+    "azul": "#6c757d",        # acento (hover de cabeçalho, etc.)
     "azul_hover": "#5a6268",
     "cinza": "#6c757d",
     "cinza_hover": "#5a6268",
-    "acento": "#06b6d4",      # destaque — ciano (seleção, status "Executando")
+    "acento": "#06b6d4",      # destaque — ciano (seleção)
     "acento2": "#d946ef",     # destaque — violeta elétrico (detalhes pontuais)
     "texto": "#212529",       # texto escuro (corpo, sobre o cinza claro — legibilidade)
-    "muted": "#6c757d",       # texto secundário
-    "sel": "#dee2e6",         # seleção na tabela
+    "muted": "#6b7280",       # texto secundário
+    "sel": "#e5e7eb",         # seleção na tabela
     "linha_alt": "#f8f9fa",
-    "log_bg": "#000000",      # LOG PRETO
+    "log_bg": "#000000",      # LOG PRETO (igual nos dois temas)
     "log_fg": "#e0e0e0",
-    # Botões arredondados — CINZA, letras BRANCAS
-    "btn": "#6c757d",
-    "btn_hover": "#5a6268",
-    "btn_txt": "#ffffff",
-    "btn_dis": "#ced4da",
-    "btn_borda": "#5a6268",
-    "stop": "#dc2626",        # Parar em VERMELHO
+    "btn_dis": "#f3f4f6",
+    "stop": "#dc2626",        # identidade do Parar (outline vermelho)
     "stop_hover": "#b91c1c",
-    "borda": "#ced4da",
+    "stop_bg_hover": "#fef2f2",  # tingimento do hover do Parar
+    "borda": "#e5e7eb",       # hairline (1px, cinza claro)
 }
 
-# status -> (cor do texto, cor de fundo da célula) — chips sobre fundo claro
-STATUS_CORES = {
-    "—": ("#64748b", PALETA["surface"]),
-    "Na fila": ("#dee2e6", "#495057"),
-    "Executando": ("#67e8f9", "#155e75"),
-    "Passou": ("#5bd68a", "#1c3f2b"),
-    "Falhou": ("#f28b8b", "#4a2323"),
-    "Skip": ("#f3c164", "#453413"),
-    "Erro": ("#f28b8b", "#4a2323"),
+# Paleta ESCURA — mesmas chaves, invertendo pra um cinza-grafite quente com
+# cards um pouco mais claros que o fundo (em vez de branco).
+PALETA_ESCURA = {
+    "bg": "#1c1c1a",
+    "surface": "#242422",
+    "header": "#201f1d",
+    "header_txt": "#f2f2f0",
+    "azul": "#8a8a83",
+    "azul_hover": "#a0a098",
+    "cinza": "#8a8a83",
+    "cinza_hover": "#a0a098",
+    "acento": "#22d3ee",
+    "acento2": "#e879f9",
+    "texto": "#e8e8e6",
+    "muted": "#9a9a94",
+    "sel": "#33332f",
+    "linha_alt": "#201f1d",
+    "log_bg": "#000000",
+    "log_fg": "#e0e0e0",
+    "btn_dis": "#302f2c",
+    "stop": "#f87171",
+    "stop_hover": "#ef4444",
+    "stop_bg_hover": "#3f1d1d",  # tingimento do hover do Parar
+    "borda": "#3a3a37",
 }
+
+# status -> (cor do texto, cor de fundo da célula) — "soft badge": no tema
+# claro, fundo clarinho + texto escuro da MESMA cor (sem neon em fundo
+# branco); no escuro, o mesmo espírito invertido (fundo escurinho + texto
+# vivo). "Executando" fica só com o texto em destaque (fundo normal da
+# tabela), por não ser um resultado final.
+STATUS_CORES_CLARO = {
+    "—": ("#6b7280", PALETA_CLARA["surface"]),
+    "Na fila": ("#475569", "#e2e8f0"),
+    "Executando": ("#0e7490", PALETA_CLARA["surface"]),
+    "OK": ("#166534", "#dcfce7"),
+    "NOK": ("#991b1b", "#fee2e2"),
+    "Skip": ("#92400e", "#fef3c7"),
+    "Erro": ("#9a3412", "#ffedd5"),
+}
+STATUS_CORES_ESCURO = {
+    "—": ("#9a9a94", PALETA_ESCURA["surface"]),
+    "Na fila": ("#d4d4d0", "#3a3a37"),
+    "Executando": ("#22d3ee", PALETA_ESCURA["surface"]),
+    "OK": ("#4ade80", "#14532d"),
+    "NOK": ("#f87171", "#450a0a"),
+    "Skip": ("#fbbf24", "#451a03"),
+    "Erro": ("#fb923c", "#431407"),
+}
+
+TEMA_ESCURO = _carregar_tema_escuro()   # lembrado do CONFIG_FILE
+PALETA = PALETA_ESCURA if TEMA_ESCURO else PALETA_CLARA   # dict "ativo"
+STATUS_CORES = STATUS_CORES_ESCURO if TEMA_ESCURO else STATUS_CORES_CLARO
 
 # Fontes (definidas em runtime)
 FONTE = "Segoe UI"            # fonte geral
 FONTE_BTN = ("Segoe UI", "bold")  # (família, peso) dos botões
 FONTE_NEGRITO = ("Segoe UI", "bold")  # (família, peso) de títulos/cabeçalhos
+FONTE_ICONE = None            # fonte de ícones (None = sem ícone, só texto)
+
+# Glifos da fonte de ícones (Segoe Fluent Icons / Segoe MDL2 Assets — mesmos
+# codepoints nas duas). Confirmados visualmente antes de usar (ver conversa).
+ICONE_PLAY = ""
+ICONE_STOP = ""
+ICONE_REFRESH = ""
+ICONE_VASSOURA = ""  # broom — confirmado visualmente (ver conversa)
+
+
+ICONE_FOLDER = ""
+ICONE_SOL = ""
+ICONE_LUA = ""
+
+
+ICONE_BUSCA = ""
 
 
 def escolher_fonte(root):
@@ -210,13 +337,28 @@ def fonte_negrito(root):
             return (fam, "bold")
     return ("Segoe UI", "bold")
 
+
+def fonte_icone(root):
+    """Fonte de ícones — Segoe Fluent Icons (Windows 11) ou Segoe MDL2 Assets
+    (Windows 10) como alternativa; ambas trazem os mesmos glifos (play, stop,
+    refresh, save) nos codepoints usados aqui. Se nenhuma estiver instalada,
+    retorna None e os botões caem para texto puro (sem quebrar nada)."""
+    try:
+        disponiveis = set(tkfont.families(root))
+    except Exception:
+        return None
+    for fam in ("Segoe Fluent Icons", "Segoe MDL2 Assets"):
+        if fam in disponiveis:
+            return fam
+    return None
+
 # status -> rótulo exibido (com emoji)
 STATUS_ICONE = {
     "—": "—",
     "Na fila": "🕒 Na fila",
     "Executando": "⏳ Executando",
-    "Passou": "✅ Passou",
-    "Falhou": "❌ Falhou",
+    "OK": "✅ OK",
+    "NOK": "❌ NOK",
     "Skip": "⏭️ Skip",
     "Erro": "⚠️ Erro",
 }
@@ -300,24 +442,43 @@ def listar_specs():
 
 
 class RoundedButton(tk.Canvas):
-    """Botão arredondado (pílula) desenhado em Canvas — azul forte, com hover."""
+    """Botão arredondado (pílula) desenhado em Canvas.
+
+    Estilo OUTLINE por padrão (fundo transparente = mesma cor do canvas ao
+    redor, borda e texto neutros) — é o visual "secundário". Só quem precisa
+    de destaque sólido (o Play) passa bg/fg/border explícitos. Aceita um
+    glifo de ícone opcional (fonte Segoe Fluent Icons/MDL2) antes do texto."""
 
     def __init__(self, parent, text="", command=None,
-                 bg=PALETA["btn"], bg_hover=PALETA["btn_hover"], fg=PALETA["btn_txt"],
-                 bg_canvas=PALETA["bg"], radius=None, padx=18, pady=10,
-                 border=PALETA["btn_borda"], font=None, state="normal"):
+                 bg=None, bg_hover=None, fg=None,
+                 bg_canvas=None, radius=None, padx=18, pady=10,
+                 border=None, font=None, state="normal", icon=None):
+        # bg_canvas=None (em vez de default PALETA["bg"] fixo) — resolvido
+        # aqui dentro, em runtime, pra acompanhar o tema atual mesmo depois
+        # de uma troca claro/escuro (default de argumento só roda 1x, na
+        # definição da classe, e ficaria preso na cor do tema de então).
+        bg_canvas = bg_canvas if bg_canvas is not None else PALETA["bg"]
         if font is None:
             # Fonte dos botões: Inter Medium (peso no nome da família) quando
             # instalada; senão cai no melhor disponível resolvido em runtime.
             font = (FONTE_BTN[0], 10, FONTE_BTN[1])
         peso = font[2] if len(font) > 2 else "normal"
         self._font = tkfont.Font(family=font[0], size=font[1], weight=peso)
+        self._icon = icon
+        self._icon_font = tkfont.Font(family=FONTE_ICONE, size=font[1] + 3) if (icon and FONTE_ICONE) else None
         self._text = text
         self._command = command
-        self._bg, self._bg_hover, self._fg = bg, bg_hover, fg
-        self._border = border
+        # Outline por padrão: fundo = cor do canvas ao redor (parece
+        # "transparente"), texto/borda cinza-neutro. Só sobrescreve quem
+        # passar valores explícitos (ex.: os botões Play, em azul sólido).
+        self._bg = bg if bg is not None else bg_canvas
+        self._bg_hover = bg_hover if bg_hover is not None else PALETA["sel"]
+        self._fg = fg if fg is not None else PALETA["texto"]
+        self._border = border if border is not None else PALETA["borda"]
         self._state = state
-        self._cw = self._font.measure(text) + 2 * padx
+        self._icon_w = self._icon_font.measure(icon) if self._icon_font else 0
+        self._gap = 6 if self._icon_w else 0
+        self._cw = self._icon_w + self._gap + self._font.measure(text) + 2 * padx
         self._ch = self._font.metrics("linespace") + 2 * pady
         self._r = radius if radius is not None else self._ch // 2
         super().__init__(parent, width=self._cw, height=self._ch,
@@ -340,10 +501,18 @@ class RoundedButton(tk.Canvas):
     def _desenhar(self, hover=False):
         self.delete("all")
         self._shape = self._rrect(1, 1, self._cw - 1, self._ch - 1, self._r)
-        borda = self._border if self._state != "disabled" else "#3a4f6f"
+        borda = self._border if self._state != "disabled" else PALETA["borda"]
         self.itemconfig(self._shape, fill=self._fill(hover), outline=borda, width=1)
-        cor_txt = self._fg if self._state != "disabled" else "#8ea0b8"
-        self.create_text(self._cw // 2, self._ch // 2, text=self._text, fill=cor_txt, font=self._font)
+        cor_txt = self._fg if self._state != "disabled" else PALETA["muted"]
+        if self._icon_font and self._icon:
+            largura_total = self._icon_w + self._gap + self._font.measure(self._text)
+            x0 = (self._cw - largura_total) // 2
+            self.create_text(x0 + self._icon_w // 2, self._ch // 2, text=self._icon,
+                             fill=cor_txt, font=self._icon_font)
+            self.create_text(x0 + self._icon_w + self._gap + self._font.measure(self._text) // 2,
+                             self._ch // 2, text=self._text, fill=cor_txt, font=self._font)
+        else:
+            self.create_text(self._cw // 2, self._ch // 2, text=self._text, fill=cor_txt, font=self._font)
         self.configure(cursor="hand2" if self._state == "normal" else "arrow")
 
     def _enter(self, _):
@@ -363,46 +532,74 @@ class RoundedButton(tk.Canvas):
         self._desenhar()
 
 
-class LogoValtech(tk.Canvas):
-    """Marca 'Valtech' + estrela de 8 pontas, desenhada em Canvas.
+class Card(tk.Frame):
+    """Container com cantos arredondados (fundo desenhado em Canvas) — dá o
+    efeito de "card" branco flutuando sobre o cinza clarinho da janela.
 
-    Fica nítida em qualquer DPI e não depende de glifo de emoji para a estrela.
-    O tamanho é derivado das métricas da fonte, então acompanha o tk scaling.
-    """
+    O conteúdo real (Treeview, Text etc.) vai dentro de `.corpo`, que é
+    posicionado por cima do Canvas com um pequeno respiro nas bordas."""
 
-    def __init__(self, parent, bg, fg, size=20, family=None, star_fill=None):
-        familia = family or FONTE
-        self._font = tkfont.Font(family=familia, size=size, weight="normal")
-        texto = "Valtech"
-        pad = 2
-        tw = self._font.measure(texto)
-        th = self._font.metrics("linespace")
-        estrela = int(th * 0.82)          # diâmetro da estrela
-        gap = int(th * 0.34)              # espaço entre palavra e estrela
-        w = pad + tw + gap + estrela + pad
-        h = th
-        super().__init__(parent, width=w, height=h, bg=bg,
-                         highlightthickness=0, bd=0, takefocus=0)
-        self.create_text(pad, h / 2, text=texto, anchor="w", fill=fg,
-                         font=self._font)
-        cx = pad + tw + gap + estrela / 2
-        self._estrela(cx, h / 2, estrela / 2, star_fill or fg)
+    def __init__(self, parent, bg_janela, bg_card=None, borda=None, radius=12, respiro=1):
+        bg_card = bg_card if bg_card is not None else PALETA["surface"]
+        borda = borda if borda is not None else PALETA["borda"]
+        super().__init__(parent, bg=bg_janela)
+        self._radius = radius
+        self._bg_card = bg_card
+        self._borda = borda
+        self._canvas = tk.Canvas(self, bg=bg_janela, highlightthickness=0, bd=0)
+        self._canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        self.corpo = tk.Frame(self, bg=bg_card)
+        self.corpo.place(x=respiro, y=respiro, relwidth=1, relheight=1,
+                          width=-2 * respiro, height=-2 * respiro)
+        self._canvas.bind("<Configure>", self._redesenhar)
 
-    def _estrela(self, cx, cy, R, fill):
-        # asterisco de 8 pontas: 16 vértices alternando raio externo/interno
-        r = R * 0.17  # raio interno pequeno -> pontas finas (estilo Valtech)
-        pts = []
-        for i in range(16):
-            ang = math.radians(i * 22.5 - 90.0)
-            rad = R if i % 2 == 0 else r
-            pts.extend([cx + rad * math.cos(ang), cy + rad * math.sin(ang)])
-        self.create_polygon(pts, fill=fill, outline=fill, joinstyle="miter")
+    def _redesenhar(self, _event=None):
+        self._canvas.delete("all")
+        w = max(self._canvas.winfo_width(), 2 * self._radius + 1)
+        h = max(self._canvas.winfo_height(), 2 * self._radius + 1)
+        r = self._radius
+        pts = [r, 0, w - r, 0, w, 0, w, r, w, h - r, w, h,
+               w - r, h, r, h, 0, h, 0, h - r, 0, r, 0, 0]
+        self._canvas.create_polygon(pts, smooth=True, splinesteps=36,
+                                    fill=self._bg_card, outline=self._borda, width=1)
+
+
+class GroupBox(tk.Frame):
+    """Como o Card, mas se ajusta ao TAMANHO DO PRÓPRIO CONTEÚDO em vez de
+    exigir um tamanho dado de fora (o Card usa `place`, que precisa que o pai
+    já dite o tamanho — não serve pra agrupar botões numa toolbar, que deve
+    encolher/crescer com a quantidade de botões). Usado pra agrupar botões
+    por função com uma borda arredondada, igual a dos próprios botões."""
+
+    def __init__(self, parent, bg_janela, bg_card=None, borda=None, radius=14, respiro=6):
+        bg_card = bg_card if bg_card is not None else PALETA["surface"]
+        borda = borda if borda is not None else PALETA["borda"]
+        super().__init__(parent, bg=bg_janela)
+        self._radius = radius
+        self._bg_card = bg_card
+        self._borda = borda
+        self._canvas = tk.Canvas(self, bg=bg_janela, highlightthickness=0, bd=0)
+        self._canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        tk.Misc.lower(self._canvas)  # Canvas.lower() é tag_lower (itens), não serve pra z-order do widget
+        self.corpo = tk.Frame(self, bg=bg_card)
+        self.corpo.pack(padx=respiro, pady=respiro)
+        self._canvas.bind("<Configure>", self._redesenhar)
+
+    def _redesenhar(self, _event=None):
+        self._canvas.delete("all")
+        w = max(self._canvas.winfo_width(), 2 * self._radius + 1)
+        h = max(self._canvas.winfo_height(), 2 * self._radius + 1)
+        r = self._radius
+        pts = [r, 0, w - r, 0, w, 0, w, r, w, h - r, w, h,
+               w - r, h, r, h, 0, h, 0, h - r, 0, r, 0, 0]
+        self._canvas.create_polygon(pts, smooth=True, splinesteps=36,
+                                    fill=self._bg_card, outline=self._borda, width=1)
 
 
 class RunnerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Automação Runner — Valtech")
+        self.root.title("Analista De QA Sênior")
         # fator de escala do monitor (1.0 a 96 dpi; ~1.5 a 150%)
         try:
             self.escala = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
@@ -414,18 +611,27 @@ class RunnerApp:
         self.proc = None
         self.parar_flag = threading.Event()
         self.rodando = False
+        # Estado da busca do Jira (independente do self.rodando/self.proc dos
+        # specs Cypress — pode-se buscar do Jira enquanto uma suíte roda).
+        self.jira_dir = _carregar_pasta_jira() or (
+            PASTA_JIRA_PADRAO if os.path.isdir(PASTA_JIRA_PADRAO) else None)
+        self.proc_jira = None
+        self.rodando_jira = False
+        self._jira_rascunhos_antes = set()
         self.iid_por_spec = {}
         self.spec_por_iid = {}
         self.pastas_iids = set()
-        self.status_por_spec = {}   # spec -> (status_key, detalhe)
+        self.status_por_spec = {}   # spec -> status_key
         self.spec_inicio = {}       # spec -> time.time() de quando começou a rodar
         self.tempo_por_spec = {}    # spec -> tempo formatado (exibido na coluna)
         self._tick_ativo = False
+        self._inicio_geral = None   # time.time() de quando a execução (lote) começou
 
-        global FONTE, FONTE_BTN, FONTE_NEGRITO
+        global FONTE, FONTE_BTN, FONTE_NEGRITO, FONTE_ICONE
         FONTE = escolher_fonte(self.root)
         FONTE_BTN = fonte_botao(self.root)
         FONTE_NEGRITO = fonte_negrito(self.root)
+        FONTE_ICONE = fonte_icone(self.root)
 
         self._aplicar_tema()
         self._montar_ui()
@@ -447,12 +653,19 @@ class RunnerApp:
             pass
         st.configure(".", background=PALETA["bg"], foreground=PALETA["texto"], font=(FONTE, 10))
         st.configure("TFrame", background=PALETA["bg"])
+        st.configure("TPanedwindow", background=PALETA["bg"])
         st.configure("TLabel", background=PALETA["bg"], foreground=PALETA["texto"])
         st.configure("Muted.TLabel", background=PALETA["bg"], foreground=PALETA["muted"])
+        # Variantes "Card" — mesmos estilos, mas com fundo branco (para uso
+        # dentro de um Card, ver classe Card): evita frames/labels ttk
+        # mostrando o cinza da janela por trás, destoando do card branco.
+        st.configure("Card.TFrame", background=PALETA["surface"])
+        st.configure("Card.TLabel", background=PALETA["surface"], foreground=PALETA["texto"])
+        st.configure("CardMuted.TLabel", background=PALETA["surface"], foreground=PALETA["muted"])
         # Cabeçalho (faixa azul)
         st.configure("Header.TFrame", background=PALETA["header"])
         st.configure("Header.TLabel", background=PALETA["header"], foreground=PALETA["header_txt"])
-        st.configure("HeaderHint.TLabel", background=PALETA["header"], foreground="#495057")
+        st.configure("HeaderHint.TLabel", background=PALETA["header"], foreground=PALETA["muted"])
         # Campo de texto
         st.configure("TEntry", fieldbackground=PALETA["surface"], foreground=PALETA["texto"], padding=4)
         # Botões — secundário (cinza) e primário (azul)
@@ -466,10 +679,11 @@ class RunnerApp:
                background=[("active", PALETA["azul_hover"]), ("disabled", "#9db8e8")])
         st.configure("Stop.TButton", background="#b23b3b", foreground="#ffffff")
         st.map("Stop.TButton", background=[("active", "#8f2f2f"), ("disabled", "#d9b3b3")])
-        # Tabela (com borda de card)
+        # Tabela — sem borda própria (quem desenha a borda arredondada é o
+        # Card ao redor, ver classe Card e _montar_ui).
         st.configure("Treeview", background=PALETA["surface"], fieldbackground=PALETA["surface"],
                      foreground=PALETA["texto"], rowheight=int(26 * getattr(self, "escala", 1.0)),
-                     borderwidth=1, relief="solid", bordercolor=PALETA["borda"])
+                     borderwidth=0, relief="flat")
         st.configure("Treeview.Heading", background=PALETA["header"], foreground=PALETA["header_txt"],
                      relief="flat", padding=6, font=(FONTE_NEGRITO[0], 10, FONTE_NEGRITO[1]))
         st.map("Treeview.Heading", background=[("active", PALETA["azul"])],
@@ -481,10 +695,15 @@ class RunnerApp:
         # Faixa de cabeçalho azul
         header = ttk.Frame(self.root, style="Header.TFrame", padding=(12, 10))
         header.pack(fill="x")
-        ttk.Label(header, text="Automação Runner",
+        ttk.Label(header, text="Analista De QA Sênior",
                   style="Header.TLabel", font=(FONTE_NEGRITO[0], 13, FONTE_NEGRITO[1])).grid(row=0, column=0, columnspan=2, sticky="w")
-        LogoValtech(header, bg=PALETA["header"], fg=PALETA["header_txt"],
-                    size=20, star_fill="#000000").grid(row=0, column=2, sticky="e")
+        # Botão diz o destino do clique (não o estado atual): lua+"Escuro" no
+        # tema claro, sol+"Claro" no tema escuro.
+        self.btn_tema = RoundedButton(header, text=("Claro" if TEMA_ESCURO else "Escuro"),
+                                      icon=(ICONE_SOL if TEMA_ESCURO else ICONE_LUA),
+                                      command=self._alternar_tema, bg_canvas=PALETA["header"],
+                                      padx=12, pady=6)
+        self.btn_tema.grid(row=0, column=2, sticky="e", padx=(0, 12))
 
         # Projeto de automação — aponta a GUI para qualquer projeto Cypress.
         ttk.Label(header, text="Projeto:", style="Header.TLabel").grid(row=1, column=0, sticky="w", pady=(8, 0))
@@ -492,7 +711,9 @@ class RunnerApp:
         self.projeto_entry = ttk.Entry(header, textvariable=self.projeto_var, state="readonly")
         self.projeto_entry.grid(row=1, column=1, sticky="we", padx=6, pady=(8, 0))
         RoundedButton(header, text="Procurar…", command=self._trocar_projeto,
-                      bg_canvas=PALETA["header"]).grid(row=1, column=2, pady=(8, 0))
+                      bg_canvas=PALETA["header"]).grid(row=1, column=2, pady=(8, 0), padx=(0, 6))
+        RoundedButton(header, text="Limpar", command=self._limpar_projeto,
+                      icon=ICONE_VASSOURA, bg_canvas=PALETA["header"]).grid(row=1, column=3, pady=(8, 0))
         header.columnconfigure(1, weight=1)
 
         # Dica de contexto (atualizada conforme o projeto exija ou não o cookie).
@@ -500,61 +721,200 @@ class RunnerApp:
         ttk.Label(header, style="HeaderHint.TLabel", textvariable=self.dica_var
                   ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
+        def _grupo_botoes(parent):
+            """Caixa arredondada (mesmo raio dos próprios botões) que agrupa
+            um conjunto de botões por função — puramente visual."""
+            grupo = GroupBox(parent, bg_janela=PALETA["bg"], radius=14, respiro=6)
+            return grupo
+
         botoes = ttk.Frame(self.root, padding=(10, 10))
         botoes.pack(fill="x")
-        self.btn_play_sel = RoundedButton(botoes, text="▶ Play (selecionados)", command=self.play_selecionados)
-        self.btn_play_sel.pack(side="left")
-        self.btn_play_all = RoundedButton(botoes, text="▶ Play tudo", command=self.play_tudo)
-        self.btn_play_all.pack(side="left", padx=6)
-        self.btn_parar = RoundedButton(botoes, text="■ Parar", command=self.parar, state="disabled",
-                                       bg=PALETA["stop"], bg_hover=PALETA["stop_hover"],
-                                       fg="#ffffff", border=PALETA["stop_hover"])
-        self.btn_parar.pack(side="left")
-        RoundedButton(botoes, text="Recarregar specs", command=self._popular_specs).pack(side="left", padx=6)
-        RoundedButton(botoes, text="Limpar log", command=lambda: self.log_txt.delete("1.0", "end")).pack(side="left", padx=6)
-        RoundedButton(botoes, text="Salvar log…", command=self._salvar_log).pack(side="left")
+        linha1 = ttk.Frame(botoes)  # bg da própria janela (TFrame padrão)
+        linha1.pack(fill="x")
+        linha2 = ttk.Frame(botoes)
+        linha2.pack(fill="x", pady=(8, 0))
+
+        # Linha 1, grupo "Execução": rodar/parar specs. Nenhum botão usa cor
+        # sólida — todos no mesmo outline neutro (ver RoundedButton), Play
+        # incluso (pedido do Celso: tirar o azul de destaque).
+        grupo_exec = _grupo_botoes(linha1)
+        grupo_exec.pack(side="left")
+        self.btn_play_sel = RoundedButton(grupo_exec.corpo, text="Play (selecionados)", command=self.play_selecionados,
+                                          icon=ICONE_PLAY, bg_canvas=PALETA["surface"])
+        self.btn_play_sel.pack(side="left", padx=(0, 4))
+        self.btn_play_all = RoundedButton(grupo_exec.corpo, text="Play tudo", command=self.play_tudo,
+                                          icon=ICONE_PLAY, bg_canvas=PALETA["surface"])
+        self.btn_play_all.pack(side="left", padx=4)
+        self.btn_parar = RoundedButton(grupo_exec.corpo, text="Parar", command=self.parar, state="disabled",
+                                       icon=ICONE_STOP, fg=PALETA["stop"], border=PALETA["stop"],
+                                       bg_hover=PALETA["stop_bg_hover"], bg_canvas=PALETA["surface"])
+        self.btn_parar.pack(side="left", padx=(4, 0))
+
+        # Linha 1, grupo "Specs": recarregar a lista/árvore de specs.
+        grupo_specs = _grupo_botoes(linha1)
+        grupo_specs.pack(side="left", padx=(10, 0))
+        RoundedButton(grupo_specs.corpo, text="Recarregar specs", command=self._popular_specs,
+                     icon=ICONE_REFRESH, bg_canvas=PALETA["surface"]).pack(side="left")
+
         self.resumo_var = tk.StringVar(value="")
-        ttk.Label(botoes, textvariable=self.resumo_var,
-                  font=(FONTE_NEGRITO[0], 10, FONTE_NEGRITO[1])).pack(side="right")
+        ttk.Label(linha1, textvariable=self.resumo_var,
+                  font=(FONTE_NEGRITO[0], 10, FONTE_NEGRITO[1])).pack(side="right", padx=(0, 4))
 
-        # Split vertical: (topo = tabela de specs) e (base = log, largura total)
-        vsplit = ttk.Panedwindow(self.root, orient="vertical")
-        vsplit.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        # Linha 2, grupo "Log": limpar o log e abrir a pasta de evidências
+        # arquivadas (prints por projeto/data).
+        grupo_log = _grupo_botoes(linha2)
+        grupo_log.pack(side="left")
+        RoundedButton(grupo_log.corpo, text="Limpar log", icon=ICONE_VASSOURA,
+                     command=lambda: self.log_txt.delete("1.0", "end"),
+                     bg_canvas=PALETA["surface"]).pack(side="left", padx=(0, 4))
+        RoundedButton(grupo_log.corpo, text="Abrir evidências", command=self._abrir_pasta_evidencias,
+                     icon=ICONE_FOLDER, bg_canvas=PALETA["surface"]).pack(side="left", padx=(4, 0))
 
-        # Tabela de specs (agrupada por pasta)
-        esq = ttk.Frame(vsplit)
-        cols = ("status", "detalhe", "tempo")
-        self.tree = ttk.Treeview(esq, columns=cols, show="tree headings", selectmode="extended", height=14)
+        # Linha 2, grupo "Integrações" (Automation/jira-automate) — isolado à
+        # direita, mesmo estilo neutro dos demais grupos (sem tingimento de
+        # cor — pedido do Celso).
+        grupo_integr = _grupo_botoes(linha2)
+        grupo_integr.pack(side="right")
+        self.btn_jira = RoundedButton(grupo_integr.corpo, text="Automation", command=self._buscar_jira,
+                                      icon=ICONE_BUSCA, bg_canvas=PALETA["surface"])
+        self.btn_jira.pack(side="left", padx=(0, 4))
+        RoundedButton(grupo_integr.corpo, command=self._trocar_pasta_jira, icon=ICONE_FOLDER,
+                     bg_canvas=PALETA["surface"], padx=10, pady=6).pack(side="left", padx=(4, 0))
+
+        # Linha 3: feedback textual da última busca do Automation (quando
+        # rodou, quantos rascunhos novos apareceram) — só aparece depois da
+        # primeira busca da sessão (ver "jira_fim" em _drenar_fila).
+        linha3 = ttk.Frame(botoes)
+        linha3.pack(fill="x", pady=(4, 0))
+        self.jira_status_var = tk.StringVar(value="")
+        ttk.Label(linha3, textvariable=self.jira_status_var, foreground=PALETA["muted"]
+                  ).pack(side="right")
+
+        # Split horizontal: (esquerda = tabela de specs) e (direita = log)
+        split = ttk.Panedwindow(self.root, orient="horizontal")
+        split.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        # Tabela de specs (agrupada por pasta) — dentro de um Card branco.
+        # A evidência (print) do spec selecionado vira uma linha compacta no
+        # rodapé deste mesmo Card (ver _mostrar_print), não um painel à parte
+        # — assim a tabela usa o espaço todo quando não há print pra mostrar.
+        esq_card = Card(split, bg_janela=PALETA["bg"])
+        esq = esq_card.corpo
+
+        # Busca/filtro por nome do spec — filtra a tabela ao digitar.
+        busca = ttk.Frame(esq, style="Card.TFrame")
+        busca.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(busca, text="Filtro:", style="Card.TLabel",
+                 font=(FONTE_NEGRITO[0], 10, FONTE_NEGRITO[1])).pack(side="left", padx=(2, 4))
+        if FONTE_ICONE:
+            ttk.Label(busca, text=ICONE_BUSCA, style="CardMuted.TLabel",
+                     font=(FONTE_ICONE, 12)).pack(side="left", padx=(0, 6))
+        self.filtro_var = tk.StringVar(value="")
+        self.filtro_var.trace_add("write", self._aplicar_filtro)
+        ttk.Entry(busca, textvariable=self.filtro_var).pack(side="left", fill="x", expand=True)
+
+        # Linha compacta de evidência (print do spec selecionado) — fica no
+        # rodapé do card, mas só aparece quando o spec tem print (ver
+        # _mostrar_print). Empacotada ANTES da tabela pra reservar o pedaço
+        # de baixo; quando escondida (grid/pack_forget), a tabela acima
+        # aproveita o espaço todo.
+        self.evid_row = ttk.Frame(esq, style="Card.TFrame")
+        self._evid_row_pack_opts = dict(side="bottom", fill="x", padx=10, pady=(0, 8))
+        self.evid_thumb = tk.Label(self.evid_row, bg="#1e2124", highlightthickness=0,
+                                   cursor="hand2")
+        self.evid_thumb.pack(side="left")
+        self.evid_thumb.bind("<Button-1>", lambda _e: self._abrir_print_atual())
+        info = ttk.Frame(self.evid_row, style="Card.TFrame")
+        info.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        self.preview_cap = tk.StringVar(value="")
+        ttk.Label(info, textvariable=self.preview_cap, style="CardMuted.TLabel",
+                 wraplength=200).pack(anchor="w")
+        self.btn_abrir_print = RoundedButton(self.evid_row, text="Ver print",
+                                             command=self._abrir_print_atual,
+                                             state="disabled", padx=14, pady=8,
+                                             bg_canvas=PALETA["surface"])
+        self.btn_abrir_print.pack(side="right")
+        self._print_atual = None   # caminho do png atualmente exibido
+        self._preview_img = None  # mantém referência da thumbnail (evita GC)
+        # ttk.Separator acima da linha, só some junto com ela.
+        self.evid_sep = ttk.Separator(esq, orient="horizontal")
+
+        tabela = ttk.Frame(esq, style="Card.TFrame")
+        tabela.pack(side="top", fill="both", expand=True)
+        cols = ("status", "tempo")
+        self.tree = ttk.Treeview(tabela, columns=cols, show="tree headings", selectmode="extended", height=14)
         self.tree.heading("#0", text="Spec")
         self.tree.heading("status", text="Status")
-        self.tree.heading("detalhe", text="Passou / Falhou / Skip")
         self.tree.heading("tempo", text="Tempo")
         self.tree.column("#0", width=int(340 * self.escala), anchor="w")
-        self.tree.column("status", width=int(100 * self.escala), anchor="center")
-        self.tree.column("detalhe", width=int(160 * self.escala), anchor="center")
-        self.tree.column("tempo", width=int(90 * self.escala), anchor="center")
-        vs = ttk.Scrollbar(esq, orient="vertical", command=self.tree.yview)
+        self.tree.column("status", width=int(120 * self.escala), anchor="center")
+        self.tree.column("tempo", width=int(100 * self.escala), anchor="center")
+        vs = ttk.Scrollbar(tabela, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vs.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        vs.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+        vs.pack(side="right", fill="y", pady=6, padx=(0, 6))
         for st_nome, (fg, bg) in STATUS_CORES.items():
             self.tree.tag_configure(st_nome, foreground=fg, background=bg)
         self.tree.tag_configure("pasta", font=(FONTE_NEGRITO[0], 10, FONTE_NEGRITO[1]),
-                                 background="#e9ecef", foreground="#212529")
-        vsplit.add(esq, weight=3)
+                                 background=PALETA["bg"], foreground=PALETA["texto"])
+        self.tree.bind("<<TreeviewSelect>>", self._on_select_spec)
 
-        # Log — na parte de baixo do sistema, ocupando a largura toda.
-        dir_ = ttk.Frame(vsplit)
-        ttk.Label(dir_, text="Log", font=(FONTE_NEGRITO[0], 10, FONTE_NEGRITO[1])).pack(anchor="w", pady=(0, 4))
+        split.add(esq_card, weight=3)
+
+        # Log — na lateral, ao lado da tabela de specs, também num Card.
+        dir_card = Card(split, bg_janela=PALETA["bg"])
+        dir_ = dir_card.corpo
+        ttk.Label(dir_, text="Log", style="Card.TLabel",
+                 font=(FONTE_NEGRITO[0], 10, FONTE_NEGRITO[1])).pack(anchor="w", padx=10, pady=(8, 4))
         self.log_txt = tk.Text(dir_, wrap="none", bg=PALETA["log_bg"], fg=PALETA["log_fg"],
                                insertbackground=PALETA["log_fg"], relief="flat", borderwidth=0,
-                               highlightthickness=1, highlightbackground=PALETA["borda"],
-                               highlightcolor=PALETA["borda"], font=("Consolas", 9))
+                               highlightthickness=0, font=("Consolas", 9))
         vl = ttk.Scrollbar(dir_, orient="vertical", command=self.log_txt.yview)
         self.log_txt.configure(yscrollcommand=vl.set)
-        self.log_txt.pack(side="left", fill="both", expand=True)
-        vl.pack(side="right", fill="y")
-        vsplit.add(dir_, weight=2)
+        self.log_txt.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=(0, 10))
+        vl.pack(side="right", fill="y", pady=(0, 10), padx=(0, 10))
+        split.add(dir_card, weight=2)
+
+    # ---------- Tema (claro/escuro) ----------
+    def _alternar_tema(self):
+        if self.rodando:
+            messagebox.showwarning("Tema", "Pare a execução antes de trocar o tema.")
+            return
+        global PALETA, STATUS_CORES, TEMA_ESCURO
+        TEMA_ESCURO = not TEMA_ESCURO
+        PALETA = PALETA_ESCURA if TEMA_ESCURO else PALETA_CLARA
+        STATUS_CORES = STATUS_CORES_ESCURO if TEMA_ESCURO else STATUS_CORES_CLARO
+        _salvar_tema_escuro(TEMA_ESCURO)
+        self._reconstruir_ui()
+
+    def _reconstruir_ui(self):
+        """Reconstrói a UI do zero pra aplicar o novo tema — RoundedButton e
+        Card guardam a cor no momento em que são criados, então só trocar o
+        dict PALETA não muda o que já está desenhado na tela. Preserva log e
+        resultados já obtidos, senão trocar de tema no meio de uma suíte
+        apagaria tudo (ver _drenar_fila/_popular_specs)."""
+        log_atual = self.log_txt.get("1.0", "end-1c")
+        status_salvo = dict(self.status_por_spec)
+        tempo_salvo = dict(self.tempo_por_spec)
+        resumo_salvo = self.resumo_var.get()
+        filtro_salvo = self.filtro_var.get()
+        for w in self.root.winfo_children():
+            w.destroy()
+        self._aplicar_tema()
+        self._montar_ui()
+        self._atualizar_dica()
+        self._popular_specs()
+        for spec, status in status_salvo.items():
+            self._set_status(spec, status, tempo=tempo_salvo.get(spec, "—"))
+        self.resumo_var.set(resumo_salvo)
+        if filtro_salvo:
+            self.filtro_var.set(filtro_salvo)
+        if log_atual:
+            self.log_txt.insert("1.0", log_atual)
+            self.log_txt.see("end")
+        if projeto.dir is None:
+            self.btn_play_sel.set_state("disabled")
+            self.btn_play_all.set_state("disabled")
 
     # ---------- Cookie ----------
     def _ler_env(self):
@@ -640,6 +1000,8 @@ class RunnerApp:
         self.iid_por_spec.clear()
         self.spec_por_iid.clear()
         self.pastas_iids.clear()
+        self.pastas_ordem = []       # ordem alfabética das pastas (p/ filtro)
+        self.specs_da_pasta = {}     # pasta_iid -> [specs] (p/ filtro)
         self.spec_inicio.clear()
         self.tempo_por_spec.clear()
 
@@ -649,17 +1011,47 @@ class RunnerApp:
             pasta = partes[2] if len(partes) >= 4 else "(raiz)"
             grupos.setdefault(pasta, []).append(spec)
 
-        total = 0
         for pasta in sorted(grupos):
-            pai = self.tree.insert("", "end", text=pasta + "/", open=True, tags=("pasta",), values=("", "", ""))
+            # Rascunhos do Automation (/jira-automate) ficam em _drafts/ até
+            # serem revisados e movidos manualmente pra outra pasta — marca
+            # com 🆕 (pasta e specs) pra ficar óbvio que ainda não foi revisado.
+            eh_rascunho = pasta == "_drafts"
+            texto_pasta = f"🆕 {pasta}/ (rascunhos do Automation — revisar e mover)" if eh_rascunho else pasta + "/"
+            pai = self.tree.insert("", "end", text=texto_pasta, open=True, tags=("pasta",), values=("", ""))
             self.pastas_iids.add(pai)
+            self.pastas_ordem.append(pai)
+            self.specs_da_pasta[pai] = list(grupos[pasta])
             for spec in grupos[pasta]:
                 nome = spec.split("/")[-1]
-                iid = self.tree.insert(pai, "end", text=nome, values=("—", "", "—"), tags=("—",))
+                if eh_rascunho:
+                    nome = f"🆕 {nome}"
+                iid = self.tree.insert(pai, "end", text=nome, values=("—", "—"), tags=("—",))
                 self.iid_por_spec[spec] = iid
                 self.spec_por_iid[iid] = spec
-                total += 1
-        self.resumo_var.set(f"{total} specs")
+        if getattr(self, "filtro_var", None) is not None:
+            self._aplicar_filtro()
+
+    def _aplicar_filtro(self, *_args):
+        """Filtra a tabela por nome do spec (case-insensitive, busca por
+        substring) — usa detach/move em vez de recriar linhas, então não
+        perde status/tempo já obtidos numa execução em andamento."""
+        termo = self.filtro_var.get().strip().lower()
+        for pasta_iid in self.pastas_ordem:
+            tem_visivel = False
+            for spec in self.specs_da_pasta.get(pasta_iid, []):
+                iid = self.iid_por_spec.get(spec)
+                if iid is None:
+                    continue
+                nome = spec.split("/")[-1].lower()
+                if not termo or termo in nome:
+                    self.tree.move(iid, pasta_iid, "end")
+                    tem_visivel = True
+                else:
+                    self.tree.detach(iid)
+            if tem_visivel:
+                self.tree.move(pasta_iid, "", "end")
+            else:
+                self.tree.detach(pasta_iid)
 
     @staticmethod
     def _formatar_tempo(segundos):
@@ -669,15 +1061,15 @@ class RunnerApp:
         m, s = divmod(segundos, 60)
         return f"{m}m {s:02d}s"
 
-    def _set_status(self, spec, status, detalhe="", tempo=None):
+    def _set_status(self, spec, status, tempo=None):
         if tempo is not None:
             self.tempo_por_spec[spec] = tempo
-        self.status_por_spec[spec] = (status, detalhe)
+        self.status_por_spec[spec] = status
         iid = self.iid_por_spec.get(spec)
         if iid:
             rotulo = STATUS_ICONE.get(status, status)
             tempo_str = self.tempo_por_spec.get(spec, "—")
-            self.tree.item(iid, values=(rotulo, detalhe, tempo_str), tags=(status,))
+            self.tree.item(iid, values=(rotulo, tempo_str), tags=(status,))
 
     def _agendar_tick(self):
         if not self._tick_ativo:
@@ -694,6 +1086,111 @@ class RunnerApp:
             self.root.after(1000, self._tick_cronometro)
         else:
             self._tick_ativo = False
+
+    # ---------- Print (evidência) ----------
+    def _print_mais_recente(self, spec):
+        # O Cypress salva os screenshots numa pasta com o NOME do arquivo do
+        # spec (ex.: "busca-com-filtro.cy.js"), que pode estar em qualquer
+        # nível dentro de cypress/screenshots. Procuramos por esse nome.
+        if not projeto.dir:
+            return None
+        base = spec.split("/")[-1]
+        padrao = os.path.join(projeto.dir, "cypress", "screenshots", "**", base, "*.png")
+        pngs = glob.glob(padrao, recursive=True)
+        return max(pngs, key=os.path.getmtime) if pngs else None
+
+    def _on_select_spec(self, _event=None):
+        for iid in self.tree.selection():
+            if iid in self.spec_por_iid:
+                self._mostrar_print(self.spec_por_iid[iid])
+                return
+
+    def _esconder_linha_evidencia(self):
+        self.evid_sep.pack_forget()
+        self.evid_row.pack_forget()
+
+    def _mostrar_linha_evidencia(self):
+        # Separador primeiro (fica acima), depois a linha — ambos side="bottom"
+        # pra não brigar com a tabela (side="top", expand=True) por espaço.
+        self.evid_sep.pack(side="bottom", fill="x", padx=10)
+        self.evid_row.pack(**self._evid_row_pack_opts)
+
+    def _mostrar_print(self, spec):
+        nome_spec = spec.split("/")[-1]
+        caminho = self._print_mais_recente(spec)
+        if not caminho:
+            self._print_atual = None
+            self._preview_img = None
+            self._esconder_linha_evidencia()
+            return
+        try:
+            img = tk.PhotoImage(file=caminho)
+            # Thumbnail pequena (~80px de largura) — só um indicador visual,
+            # o print de verdade é aberto em janela separada via "Ver print".
+            fator = max(1, math.ceil(img.width() / 80))
+            thumb = img.subsample(fator, fator) if fator > 1 else img
+            self._preview_img = thumb  # mantém referência (evita GC)
+            self.evid_thumb.config(image=thumb)
+            self._print_atual = caminho
+            self.preview_cap.set(f"{nome_spec}\n{os.path.basename(caminho)}")
+            self.btn_abrir_print.set_state("normal")
+            self._mostrar_linha_evidencia()
+        except Exception as e:
+            self._print_atual = None
+            self._preview_img = None
+            self._esconder_linha_evidencia()
+            logger.warning("Não consegui gerar a thumbnail do print de %s", spec, exc_info=True)
+            self._log(f"[evidência] Não consegui exibir o print de {nome_spec}: {e}\n")
+
+    def _abrir_print_atual(self):
+        if self._print_atual and os.path.exists(self._print_atual):
+            try:
+                os.startfile(self._print_atual)  # Windows
+            except Exception as e:
+                messagebox.showerror("Print", str(e))
+
+    # ---------- Evidências (arquivo local, organizado por data) ----------
+    def _pasta_evidencias(self, data=None):
+        """Pasta onde as evidências ficam arquivadas: em Downloads (fora do
+        repositório Cypress, onde o próprio Cypress sobrescreve
+        cypress/screenshots a cada rodada), organizada por projeto e depois
+        por data — Downloads/Automacao Runner - Evidencias/<projeto>/AAAA-MM-DD/."""
+        if not projeto.dir:
+            return None
+        nome_projeto = os.path.basename(os.path.normpath(projeto.dir))
+        data = data or datetime.now().strftime("%Y-%m-%d")
+        pasta = os.path.join(PASTA_EVIDENCIAS_BASE, nome_projeto, data)
+        os.makedirs(pasta, exist_ok=True)
+        return pasta
+
+    def _arquivar_evidencia(self, spec, status):
+        """Copia o print mais recente do spec pra pasta de evidências do dia,
+        com o status e o horário no nome (evita sobrescrever entre specs
+        homônimos ou reexecuções do mesmo spec no mesmo dia)."""
+        origem = self._print_mais_recente(spec)
+        if not origem:
+            return
+        pasta = self._pasta_evidencias()
+        if not pasta:
+            return
+        nome_spec = os.path.splitext(spec.split("/")[-1])[0]
+        carimbo = datetime.now().strftime("%H%M%S")
+        destino = os.path.join(pasta, f"{nome_spec}_{status}_{carimbo}.png")
+        try:
+            shutil.copy2(origem, destino)
+        except Exception as e:
+            logger.warning("Não consegui arquivar evidência de %s", spec, exc_info=True)
+            self._log(f"[evidência] Falha ao arquivar cópia de {spec}: {e}\n")
+
+    def _abrir_pasta_evidencias(self):
+        pasta = self._pasta_evidencias()
+        if not pasta:
+            messagebox.showwarning("Evidências", "Selecione um projeto Cypress primeiro.")
+            return
+        try:
+            os.startfile(pasta)  # Windows
+        except Exception as e:
+            messagebox.showerror("Evidências", str(e))
 
     # ---------- Projeto ----------
     def _trocar_projeto(self):
@@ -731,6 +1228,204 @@ class RunnerApp:
         # (após a busca da pasta). Não é obrigatório neste momento.
         if self._projeto_requer_cookie():
             self._pedir_cookie(obrigatorio=False)
+
+    def _limpar_projeto(self):
+        """Tira o projeto atual da GUI (não some do disco) — pra não sempre
+        abrir já apontando pra pasta anterior, mostrando specs de um projeto
+        que não é o que o usuário quer ver agora."""
+        if self.rodando:
+            messagebox.showwarning("Projeto", "Pare a execução antes de limpar o projeto.")
+            return
+        projeto.limpar()
+        _salvar_ultimo_projeto(None)
+        self.projeto_var.set("(nenhum projeto selecionado)")
+        self.btn_play_sel.set_state("disabled")
+        self.btn_play_all.set_state("disabled")
+        self.status_por_spec.clear()
+        self.resumo_var.set("")
+        self._popular_specs()
+        self._atualizar_dica()
+        self._log("[projeto] Nenhum projeto selecionado.\n")
+
+    def _pasta_projeto_completo(self, evitar):
+        """Acha uma pasta de referência que tenha o skill E o script de busca
+        do Jira (projeto pronto de verdade, não só o skill copiado antes),
+        evitando devolver a própria pasta nova (`evitar`)."""
+        for candidata in (self.jira_dir, PASTA_JIRA_PADRAO):
+            if not candidata or os.path.normpath(candidata) == os.path.normpath(evitar):
+                continue
+            if (os.path.isfile(os.path.join(
+                    candidata, ".claude", "skills", "jira-automate", "SKILL.md"))
+                    and os.path.isfile(os.path.join(candidata, "scripts", "jira-fetch-tasks.js"))):
+                return candidata
+        return None
+
+    def _pasta_projeto_pronta(self, pasta):
+        """True só se `pasta` já tem tudo que o /jira-automate precisa pra
+        rodar de fato (skill + script de busca + estrutura Cypress) — não
+        basta ter só o SKILL.md, como o log do Celso mostrou."""
+        return all(os.path.exists(os.path.join(pasta, item))
+                   for item in ITENS_PROJETO_JIRA)
+
+    def _copiar_projeto_jira(self, origem, destino):
+        """Copia o script de busca do Jira + estrutura Cypress (support,
+        specs de exemplo, config) + skill de `origem` pra `destino`, sem
+        levar node_modules/.git/screenshots/segredos. Levanta exceção em
+        caso de falha (quem chama decide como reportar)."""
+        for item in ITENS_PROJETO_JIRA:
+            src = os.path.join(origem, item)
+            dst = os.path.join(destino, item)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True,
+                                 ignore=IGNORAR_COPIA_CYPRESS)
+            elif os.path.isfile(src):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+
+    def _validar_pasta_jira(self, escolha):
+        """Confere se a pasta escolhida já está pronta pro /jira-automate
+        (skill + script de busca + estrutura Cypress). Se não, oferece:
+        copiar tudo isso de um projeto de referência, usar mesmo assim
+        (sem garantias), ou cancelar. Retorna True/False."""
+        if self._pasta_projeto_pronta(escolha):
+            return True
+        faltando = [item for item in ITENS_PROJETO_JIRA
+                    if not os.path.exists(os.path.join(escolha, item))]
+        resposta = messagebox.askyesnocancel(
+            "Projeto incompleto para o Automation",
+            "Essa pasta não tem tudo que o /jira-automate precisa pra "
+            "funcionar de verdade (só o skill não é suficiente — ele também "
+            "usa o script de busca do Jira e a estrutura Cypress existente "
+            "como referência de estilo).\n\n"
+            "Faltando:\n" + "\n".join(f"  - {f}" for f in faltando) + "\n\n"
+            "Sim = copiar tudo isso de um projeto já configurado, pra esta pasta\n"
+            "Não = usar mesmo assim (o Claude pode não conseguir completar)\n"
+            "Cancelar = não fazer nada")
+        if resposta is None:
+            return False
+        if resposta is False:
+            return True
+        origem = self._pasta_projeto_completo(escolha)
+        if not origem:
+            messagebox.showerror(
+                "Cópia não disponível",
+                "Não achei nenhuma pasta configurada com um projeto completo "
+                "(skill + script de busca) pra copiar. Configure uma pasta de "
+                "referência primeiro (o botão de pasta ao lado de 'Automation').")
+            return False
+        try:
+            self._copiar_projeto_jira(origem, escolha)
+        except Exception as e:
+            messagebox.showerror("Erro ao copiar o projeto", f"{e}")
+            logger.warning("Falha ao copiar projeto jira-automate de %s para %s",
+                            origem, escolha, exc_info=True)
+            return False
+        self._log(f"[jira] Projeto (skill + script + estrutura Cypress) "
+                   f"copiado de {origem} para {escolha}\n")
+        self._log("[jira] Lembre-se de rodar 'npm install' na pasta nova e "
+                   "configurar cypress.env.json antes de rodar specs de verdade.\n")
+        return True
+
+    def _trocar_pasta_jira(self):
+        """Só define a sugestão inicial que aparece no seletor de pasta do
+        'Automation' — quem escolhe a pasta de cada busca é _buscar_jira,
+        que sempre pergunta (Celso roda o Automation para projetos
+        diferentes, então não quis um valor fixo memorizado)."""
+        inicial = (self.jira_dir if self.jira_dir and os.path.isdir(self.jira_dir)
+                   else PASTA_BUSCA_PADRAO)
+        escolha = filedialog.askdirectory(
+            title="Selecione a pasta do projeto com o skill /jira-automate", initialdir=inicial)
+        if not escolha:
+            return
+        escolha = os.path.normpath(escolha)
+        if not self._validar_pasta_jira(escolha):
+            return
+        self.jira_dir = escolha
+        _salvar_pasta_jira(escolha)
+        self._log(f"[jira] Pasta configurada: {escolha}\n")
+
+    def _buscar_jira(self):
+        """Roda o Claude Code em modo não-interativo (`-p`) chamando o skill
+        /jira-automate na pasta escolhida — busca chamados novos do Jira e
+        gera rascunhos de teste em cypress/e2e/_drafts/, sem precisar abrir o
+        chat manualmente. Usa --dangerously-skip-permissions porque, sem UI,
+        o Claude Code não teria como pedir confirmação a cada ação (rodar o
+        script Node, escrever o arquivo do rascunho) — escolha do usuário.
+
+        Pergunta a pasta a cada clique (em vez de reusar sempre a mesma) —
+        Celso gera specs para projetos diferentes, não só um fixo. A própria
+        escolha da pasta já serve como confirmação de que quer rodar."""
+        if self.rodando_jira:
+            return
+        claude_cmd = shutil.which("claude")
+        if not claude_cmd:
+            messagebox.showerror(
+                "Claude Code não encontrado",
+                "Não encontrei o executável 'claude' no PATH.\n"
+                "Confirme se o Claude Code CLI está instalado e acessível pelo "
+                "terminal, e tente de novo.")
+            return
+        inicial = (self.jira_dir if self.jira_dir and os.path.isdir(self.jira_dir)
+                   else PASTA_BUSCA_PADRAO)
+        escolha = filedialog.askdirectory(
+            title="Selecione a pasta do projeto para gerar as specs (Automation)",
+            initialdir=inicial)
+        if not escolha:
+            return
+        escolha = os.path.normpath(escolha)
+        if not self._validar_pasta_jira(escolha):
+            return
+        self.jira_dir = escolha
+        _salvar_pasta_jira(escolha)
+        # Snapshot dos rascunhos ANTES de rodar — comparado com o snapshot de
+        # depois (ver _drenar_fila/"jira_fim") pra saber quantos são novos
+        # desta busca, e mostrar isso pro usuário (ver _rascunhos_jira).
+        self._jira_rascunhos_antes = self._rascunhos_jira(self.jira_dir)
+        self.rodando_jira = True
+        self.btn_jira.set_state("disabled")
+        self._log(f"\n===== Buscando chamados do Jira em {self.jira_dir} =====\n")
+        threading.Thread(target=self._worker_jira, args=(claude_cmd,), daemon=True).start()
+
+    @staticmethod
+    def _rascunhos_jira(pasta_projeto):
+        """Lista os arquivos de rascunho já gerados pelo /jira-automate em
+        cypress/e2e/_drafts/ (dentro do projeto passado). Usado tanto pro
+        indicador de "última busca" quanto pra marcar specs na árvore."""
+        padrao = os.path.join(pasta_projeto, "cypress", "e2e", "_drafts", "*.cy.js")
+        return set(glob.glob(padrao))
+
+    def _worker_jira(self, claude_cmd):
+        env = os.environ.copy()
+        env.pop("ELECTRON_RUN_AS_NODE", None)  # mesmo motivo do _worker: evita --smoke-test
+        try:
+            self.proc_jira = subprocess.Popen(
+                [claude_cmd, "-p", "/jira-automate", "--dangerously-skip-permissions"],
+                cwd=self.jira_dir, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+            )
+        except Exception as e:
+            self.fila.put(("log", f"[jira] Erro ao iniciar o Claude Code: {e}\n"))
+            self.fila.put(("jira_fim",))
+            return
+
+        def matar_por_timeout(p=self.proc_jira):
+            if p.poll() is None:
+                self.fila.put(("log",
+                    f"[jira] Tempo esgotado após {JIRA_TIMEOUT_S}s — encerrando.\n"))
+                _matar_processo(p)
+        timer = threading.Timer(JIRA_TIMEOUT_S, matar_por_timeout)
+        timer.start()
+        try:
+            for linha in self.proc_jira.stdout:
+                self.fila.put(("log", linha))
+            self.proc_jira.wait()
+        finally:
+            timer.cancel()
+
+        self.fila.put(("log",
+            f"\n>>> Busca do Jira concluída (código {self.proc_jira.returncode}).\n"))
+        self.fila.put(("jira_fim",))
 
     # ---------- Execução ----------
     def _specs_alvo(self, apenas_selecionados):
@@ -776,6 +1471,7 @@ class RunnerApp:
                 return
         self.rodando = True
         self.parar_flag.clear()
+        self._inicio_geral = time.time()
         self.btn_play_sel.set_state("disabled")
         self.btn_play_all.set_state("disabled")
         self.btn_parar.set_state("normal")
@@ -792,117 +1488,109 @@ class RunnerApp:
         env = os.environ.copy()
         env.pop("ELECTRON_RUN_AS_NODE", None)  # evita o erro --smoke-test
         passou = falhou = skip = 0
+        total = len(specs)
 
-        # Roda TODOS os specs selecionados num ÚNICO processo Cypress: paga o
-        # boot do Electron 1x e reaproveita a sessão (cy.session) entre todos —
-        # o mais rápido. O status por spec vem do parse da saída em streaming
-        # (Running: -> Executando; bloco (Results) + Spec Ran: -> status final).
-        base_para_spec = {os.path.basename(s): s for s in specs}
-        self.fila.put(("log", f"\n===== Executando {len(specs)} spec(s) num único processo =====\n"))
-        try:
-            self.proc = subprocess.Popen(
-                [projeto.cypress_cmd, "run", "--spec", ",".join(specs), "--browser", "electron"],
-                cwd=projeto.dir, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace", bufsize=1,
-            )
-        except Exception as e:
-            self.fila.put(("log", f"[erro] {e}\n"))
-            for s in specs:
-                self.fila.put(("status", s, "Erro", ""))
-            self.fila.put(("fim", 0, len(specs), 0))
-            return
+        # Um processo Cypress POR SPEC, em sequência: paga o boot do Electron
+        # (e o login, se o projeto não reaproveitar cy.session entre specs) de
+        # novo a cada spec — mais lento que um processo único — mas em troca,
+        # se um spec travar/crashar, só ele é afetado; os próximos continuam
+        # normalmente (antes, todos rodavam num processo só e um travamento
+        # prendia o lote inteiro, sem chance de pular pro próximo).
+        self.fila.put(("log", f"\n===== Executando {total} spec(s) — um processo Cypress por spec =====\n"))
 
-        finalizados = set()
-        atual = None                 # spec em execução (pela linha 'Running:')
-        motivo_atual = None          # 1º erro (Assertion/Cypress/Type...Error) do spec atual
-        cur = {"p": 0, "f": 0, "s": 0}
-        # Timeout geral (rede de segurança contra travamento; escala com a
-        # quantidade de specs — o normal termina bem antes).
-        timeout_s = max(SPEC_TIMEOUT_S, 120 * len(specs) + 120)
-
-        def matar_por_timeout(p=self.proc):
-            if p.poll() is None:
-                self.fila.put(("log", f"[timeout] > {timeout_s}s — encerrando execução.\n"))
-                _matar_processo(p)
-        timer = threading.Timer(timeout_s, matar_por_timeout)
-        timer.start()
-        try:
-            for linha in self.proc.stdout:
-                self.fila.put(("log", linha))
-                m = re.search(r"Running:\s+(.+?\.cy\.js)", linha)
-                if m:
-                    atual = base_para_spec.get(m.group(1).strip())
-                    if atual:
-                        self.fila.put(("status", atual, "Executando", ""))
-                    cur = {"p": 0, "f": 0, "s": 0}
-                    motivo_atual = None
-                    continue
-                if motivo_atual is None:
-                    me = re.search(r"^\s*([A-Z][A-Za-z]*Error):\s*(.+)$", linha)
-                    if me:
-                        motivo_atual = f"{me.group(1)}: {me.group(2).strip()}"
-                mp = re.search(r"Passing:\s+(\d+)", linha)
-                if mp:
-                    cur["p"] = int(mp.group(1))
-                mf = re.search(r"Failing:\s+(\d+)", linha)
-                if mf:
-                    cur["f"] = int(mf.group(1))
-                ms = re.search(r"Pending:\s+(\d+)", linha)
-                if ms:
-                    cur["s"] = int(ms.group(1))
-                mr = re.search(r"Spec Ran:\s+(.+?\.cy\.js)", linha)
-                if mr:
-                    spec = base_para_spec.get(mr.group(1).strip(), atual)
-                    if spec:
-                        det = f'{cur["p"]} / {cur["f"]} / {cur["s"]}'
-                        if cur["f"] > 0:
-                            status = "Falhou"; falhou += 1
-                        elif cur["p"] > 0:
-                            status = "Passou"; passou += 1
-                        elif cur["s"] > 0:
-                            status = "Skip"; skip += 1
-                        else:
-                            status = "Erro"; falhou += 1
-                        if status in ("Falhou", "Erro") and motivo_atual:
-                            traducao = traduzir_erro(motivo_atual)
-                            self.fila.put(("log",
-                                f"\n>>> Motivo da falha em {spec}:\n"
-                                f"    Original : {motivo_atual}\n"
-                                f"    Tradução : {traducao}\n\n"))
-                        self.fila.put(("status", spec, status, det))
-                        finalizados.add(spec)
-                    atual = None
-                    motivo_atual = None
-            self.proc.wait()
-        finally:
-            timer.cancel()
-
-        # Specs que não fecharam (crash/abort/parada manual).
-        for s in specs:
-            if s in finalizados:
-                continue
+        for i, spec in enumerate(specs, start=1):
             if self.parar_flag.is_set():
-                self.fila.put(("status", s, "—", ""))
-            else:
-                self.fila.put(("status", s, "Erro", ""))
-                falhou += 1
+                self.fila.put(("status", spec, "—"))
+                continue
 
-        # Checagem cruzada: o parse da saída é heurístico (regex sobre texto do
-        # Cypress) e pode divergir de versão pra versão. O exit code do processo
-        # é a fonte de verdade (0 = tudo passou) — se não bater, avisa no log em
-        # vez de deixar o usuário confiar cegamente num resultado desatualizado.
-        codigo = self.proc.returncode
-        if codigo == 0 and falhou > 0:
-            aviso = (f"[aviso] Cypress retornou código 0 (sucesso) mas o parse contou "
-                     f"{falhou} falha(s) — desconfie do resultado e confira o log bruto.\n")
-            self.fila.put(("log", aviso))
-            logger.warning("Divergência exit_code=0 com falhou=%d specs=%s", falhou, specs)
-        elif codigo not in (0, None) and falhou == 0 and not self.parar_flag.is_set():
-            aviso = (f"[aviso] Cypress retornou código {codigo} (indica falha) mas o parse "
-                     f"não contou nenhuma — desconfie do resultado e confira o log bruto.\n")
-            self.fila.put(("log", aviso))
-            logger.warning("Divergência exit_code=%s com falhou=0 specs=%s", codigo, specs)
+            self.fila.put(("status", spec, "Executando"))
+            self.fila.put(("log", f"\n----- [{i}/{total}] {spec} -----\n"))
+            motivo_atual = None
+            cur = {"p": 0, "f": 0, "s": 0}
+            interrompido = {"timeout": False}
+
+            try:
+                self.proc = subprocess.Popen(
+                    [projeto.cypress_cmd, "run", "--spec", spec, "--browser", "electron"],
+                    cwd=projeto.dir, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1,
+                )
+            except Exception as e:
+                self.fila.put(("log", f"[erro] {e}\n"))
+                self.fila.put(("status", spec, "Erro"))
+                falhou += 1
+                continue
+
+            def matar_por_timeout(p=self.proc):
+                if p.poll() is None:
+                    interrompido["timeout"] = True
+                    self.fila.put(("log",
+                        f"[timeout] {spec} > {SPEC_TIMEOUT_S}s — encerrando só esse "
+                        f"spec; os próximos continuam.\n"))
+                    _matar_processo(p)
+            timer = threading.Timer(SPEC_TIMEOUT_S, matar_por_timeout)
+            timer.start()
+            try:
+                for linha in self.proc.stdout:
+                    self.fila.put(("log", linha))
+                    if motivo_atual is None:
+                        me = re.search(r"^\s*([A-Z][A-Za-z]*Error):\s*(.+)$", linha)
+                        if me:
+                            motivo_atual = f"{me.group(1)}: {me.group(2).strip()}"
+                    mp = re.search(r"Passing:\s+(\d+)", linha)
+                    if mp:
+                        cur["p"] = int(mp.group(1))
+                    mf = re.search(r"Failing:\s+(\d+)", linha)
+                    if mf:
+                        cur["f"] = int(mf.group(1))
+                    ms = re.search(r"Pending:\s+(\d+)", linha)
+                    if ms:
+                        cur["s"] = int(ms.group(1))
+                self.proc.wait()
+            finally:
+                timer.cancel()
+
+            sem_resultado = not (cur["p"] or cur["f"] or cur["s"])
+            if self.parar_flag.is_set() and sem_resultado:
+                self.fila.put(("status", spec, "—"))
+                continue
+            if interrompido["timeout"] and sem_resultado:
+                self.fila.put(("status", spec, "Erro"))
+                falhou += 1
+                continue
+
+            if cur["f"] > 0:
+                status = "NOK"; falhou += 1
+            elif cur["p"] > 0:
+                status = "OK"; passou += 1
+            elif cur["s"] > 0:
+                status = "Skip"; skip += 1
+            else:
+                status = "Erro"; falhou += 1
+            if status in ("NOK", "Erro") and motivo_atual:
+                traducao = traduzir_erro(motivo_atual)
+                self.fila.put(("log",
+                    f"\n>>> Motivo da falha em {spec}:\n"
+                    f"    Original : {motivo_atual}\n"
+                    f"    Tradução : {traducao}\n\n"))
+            self.fila.put(("status", spec, status))
+
+            # Checagem cruzada: o parse da saída é heurístico (regex sobre
+            # texto do Cypress) e pode divergir de versão pra versão. O exit
+            # code do processo é a fonte de verdade (0 = passou) — se não
+            # bater, avisa no log em vez de confiar cegamente no parse.
+            codigo = self.proc.returncode
+            if codigo == 0 and status in ("NOK", "Erro"):
+                aviso = (f"[aviso] {spec}: Cypress retornou código 0 (sucesso) mas eu "
+                         f"classifiquei como {status} — desconfie e confira o log bruto.\n")
+                self.fila.put(("log", aviso))
+                logger.warning("Divergência exit_code=0 com status=%s spec=%s", status, spec)
+            elif codigo not in (0, None) and status == "OK":
+                aviso = (f"[aviso] {spec}: Cypress retornou código {codigo} (indica falha) "
+                         f"mas eu classifiquei como OK — desconfie e confira o log bruto.\n")
+                self.fila.put(("log", aviso))
+                logger.warning("Divergência exit_code=%s com status=OK spec=%s", codigo, spec)
 
         self.fila.put(("fim", passou, falhou, skip))
 
@@ -914,44 +1602,49 @@ class RunnerApp:
                 if msg[0] == "log":
                     self._log(msg[1])
                 elif msg[0] == "status":
-                    spec, status, detalhe = msg[1], msg[2], msg[3]
+                    spec, status = msg[1], msg[2]
                     if status == "Executando":
                         self.spec_inicio[spec] = time.time()
-                        self._set_status(spec, status, detalhe, tempo="0s")
+                        self._set_status(spec, status, tempo="0s")
                         self._agendar_tick()
                     elif status == "Na fila":
-                        self._set_status(spec, status, detalhe, tempo="—")
+                        self._set_status(spec, status, tempo="—")
                     else:
                         inicio = self.spec_inicio.pop(spec, None)
                         tempo = self._formatar_tempo(time.time() - inicio) if inicio else None
-                        self._set_status(spec, status, detalhe, tempo=tempo)
+                        self._set_status(spec, status, tempo=tempo)
+                        if status in ("OK", "NOK", "Skip", "Erro"):
+                            self._mostrar_print(spec)  # exibe a evidência do resultado
+                            self._arquivar_evidencia(spec, status)  # e guarda uma cópia por data
                 elif msg[0] == "fim":
                     _, p, f, s = msg
-                    self.resumo_var.set(f"Passou {p} · Falhou {f} · Skip {s}")
+                    tempo_total = (self._formatar_tempo(time.time() - self._inicio_geral)
+                                   if self._inicio_geral else "—")
+                    self.resumo_var.set(f"OK {p} · NOK {f} · Skip {s} · Tempo total: {tempo_total}")
                     self.rodando = False
                     self.btn_play_sel.set_state("normal")
                     self.btn_play_all.set_state("normal")
                     self.btn_parar.set_state("disabled")
-                    self._log(f"\n>>> Fim: Passou {p} · Falhou {f} · Skip {s}\n")
+                    self._log(f"\n>>> Fim: OK {p} · NOK {f} · Skip {s} · Tempo total: {tempo_total}\n")
+                elif msg[0] == "jira_fim":
+                    self.rodando_jira = False
+                    self.btn_jira.set_state("normal")
+                    depois = self._rascunhos_jira(self.jira_dir)
+                    novos = len(depois - self._jira_rascunhos_antes)
+                    agora = datetime.now().strftime("%d/%m %H:%M")
+                    self.jira_status_var.set(
+                        f"Última busca: {agora} — {novos} spec(s) nova(s), "
+                        f"{len(depois)} no total em _drafts/")
+                    # Os rascunhos caem em cypress/e2e/_drafts/ dentro da pasta
+                    # do Jira — só recarrega a tabela se for a mesma pasta do
+                    # projeto Cypress selecionado (senão a tabela é de outro
+                    # projeto e não teria nada nesses rascunhos mesmo).
+                    if (projeto.dir and self.jira_dir
+                            and os.path.normpath(projeto.dir) == os.path.normpath(self.jira_dir)):
+                        self._popular_specs()
         except queue.Empty:
             pass
         self.root.after(120, self._drenar_fila)
-
-    def _salvar_log(self):
-        """Exporta o log da execução para um .txt — útil pra anexar num
-        relatório de bug ou guardar como evidência de auditoria."""
-        caminho = filedialog.asksaveasfilename(
-            title="Salvar log", defaultextension=".txt",
-            initialfile=f"log_automacao_{datetime.now():%Y%m%d_%H%M%S}.txt",
-            filetypes=[("Texto", "*.txt"), ("Todos os arquivos", "*.*")])
-        if not caminho:
-            return
-        try:
-            with open(caminho, "w", encoding="utf-8") as f:
-                f.write(self.log_txt.get("1.0", "end"))
-        except Exception as e:
-            logger.exception("Falha ao salvar log em %s", caminho)
-            messagebox.showerror("Erro", f"Não consegui salvar o log:\n{e}")
 
     def _log(self, txt):
         self.log_txt.insert("end", txt)
