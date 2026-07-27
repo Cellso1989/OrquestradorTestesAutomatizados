@@ -171,6 +171,7 @@ if _ultimo_projeto:
 SPEC_TIMEOUT_S = 300  # timeout por spec (evita travar a fila inteira)
 JIRA_TIMEOUT_S = 900  # timeout da busca do Jira (o Claude Code lê e escreve
                        # rascunhos de teste — pode levar mais que 1 spec)
+NPM_INSTALL_TIMEOUT_S = 300  # timeout do 'npm install' automático em projeto novo
 MAX_LOG_LINHAS = 5000  # teto de linhas do log na UI (evita crescer sem limite)
 
 # Itens que compõem um projeto pronto pro /jira-automate rodar de verdade
@@ -183,12 +184,17 @@ ITENS_PROJETO_JIRA = (
     os.path.join("cypress", "e2e"),
     "cypress.config.js",
     "package.json",
+    # cypress.env.json TAMBÉM é copiado (pedido explícito do Celso: quer
+    # projetos novos já nascendo com a mesma sessão/credenciais do projeto
+    # de origem, sem preencher tudo de novo) — ver aviso no log em
+    # _copiar_projeto_jira, já que isso duplica segredos entre pastas.
+    "cypress.env.json",
 )
-# Nunca copiar: segredos (sessão/credenciais), dependências e artefatos
-# gerados — pesados e/ou específicos da máquina/execução de origem.
+# Nunca copiar: dependências e artefatos gerados — pesados e/ou específicos
+# da máquina/execução de origem (node_modules é reinstalado via `npm install`
+# depois, ver _worker_jira).
 IGNORAR_COPIA_CYPRESS = shutil.ignore_patterns(
-    "node_modules", ".git", "screenshots", "videos", "downloads",
-    "cypress.env.json", "*.log")
+    "node_modules", ".git", "screenshots", "videos", "downloads", "*.log")
 
 # Paleta CLARA — FUNDO CINZA BEM CLARINHO + CARDS BRANCOS, com LOG PRETO. Só
 # o botão de destaque (Play) tem cor sólida — o resto usa o padrão outline do
@@ -1320,10 +1326,13 @@ class RunnerApp:
             logger.warning("Falha ao copiar projeto jira-automate de %s para %s",
                             origem, escolha, exc_info=True)
             return False
-        self._log(f"[jira] Projeto (skill + script + estrutura Cypress) "
-                   f"copiado de {origem} para {escolha}\n")
-        self._log("[jira] Lembre-se de rodar 'npm install' na pasta nova e "
-                   "configurar cypress.env.json antes de rodar specs de verdade.\n")
+        self._log(f"[jira] Projeto (skill + script + estrutura Cypress + "
+                   f"cypress.env.json) copiado de {origem} para {escolha}\n")
+        self._log("[jira] cypress.env.json foi copiado — a pasta nova usa a "
+                   "MESMA sessão/credenciais da origem (Jira e cookie), então "
+                   "cuidado ao compartilhar essa pasta com mais gente.\n")
+        self._log("[jira] Vou rodar 'npm install' automaticamente antes da "
+                   "busca (node_modules não é copiado — pesado demais).\n")
         return True
 
     def _trocar_pasta_jira(self):
@@ -1385,6 +1394,14 @@ class RunnerApp:
         self.btn_jira.set_state("disabled")
         self._log(f"\n===== Buscando chamados do Jira em {self.jira_dir} =====\n")
         threading.Thread(target=self._worker_jira, args=(claude_cmd,), daemon=True).start()
+        # Aviso só informativo (não pede decisão — a escolha da pasta acima já
+        # foi a confirmação) pra deixar claro que o Automation começou a
+        # rodar em segundo plano, já que não há mais feedback visual imediato
+        # além do botão desabilitado.
+        messagebox.showinfo(
+            "Automation",
+            f"Busca iniciada em segundo plano.\n\nPasta: {self.jira_dir}\n\n"
+            "Acompanhe o andamento pelo log.")
 
     @staticmethod
     def _rascunhos_jira(pasta_projeto):
@@ -1394,9 +1411,59 @@ class RunnerApp:
         padrao = os.path.join(pasta_projeto, "cypress", "e2e", "_drafts", "*.cy.js")
         return set(glob.glob(padrao))
 
+    def _instalar_dependencias_se_preciso(self, env):
+        """Roda 'npm install' na pasta do Automation se node_modules ainda
+        não existir (ex.: projeto recém-copiado por _copiar_projeto_jira, que
+        deliberadamente não copia node_modules — pesado demais). Bloqueia
+        (já estamos na thread de fundo do Jira, não na UI). Retorna False se
+        a instalação falhar/expirar, pra quem chamou decidir se continua."""
+        if os.path.isdir(os.path.join(self.jira_dir, "node_modules")):
+            return True
+        npm_cmd = shutil.which("npm")
+        if not npm_cmd:
+            self.fila.put(("log",
+                "[jira] 'npm' não encontrado no PATH — não consegui instalar "
+                "as dependências automaticamente. Rode 'npm install' manualmente.\n"))
+            return False
+        self.fila.put(("log", f"\n===== Instalando dependências (npm install) em "
+                              f"{self.jira_dir} =====\n"))
+        try:
+            proc = subprocess.Popen(
+                [npm_cmd, "install"], cwd=self.jira_dir, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+            )
+        except Exception as e:
+            self.fila.put(("log", f"[jira] Erro ao iniciar o 'npm install': {e}\n"))
+            return False
+
+        def matar_por_timeout(p=proc):
+            if p.poll() is None:
+                self.fila.put(("log",
+                    f"[jira] 'npm install' > {NPM_INSTALL_TIMEOUT_S}s — encerrando.\n"))
+                _matar_processo(p)
+        timer = threading.Timer(NPM_INSTALL_TIMEOUT_S, matar_por_timeout)
+        timer.start()
+        try:
+            for linha in proc.stdout:
+                self.fila.put(("log", linha))
+            proc.wait()
+        finally:
+            timer.cancel()
+        if proc.returncode != 0:
+            self.fila.put(("log",
+                f"[jira] 'npm install' terminou com erro (código {proc.returncode}).\n"))
+            return False
+        self.fila.put(("log", ">>> npm install concluído.\n"))
+        return True
+
     def _worker_jira(self, claude_cmd):
         env = os.environ.copy()
         env.pop("ELECTRON_RUN_AS_NODE", None)  # mesmo motivo do _worker: evita --smoke-test
+        if not self._instalar_dependencias_se_preciso(env):
+            self.fila.put(("log",
+                "[jira] Seguindo mesmo assim — o /jira-automate pode falhar "
+                "se depender de algum pacote não instalado.\n"))
         try:
             self.proc_jira = subprocess.Popen(
                 [claude_cmd, "-p", "/jira-automate", "--dangerously-skip-permissions"],
