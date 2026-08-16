@@ -2736,14 +2736,28 @@ class RunnerApp:
         self.progress_var.set(min(progresso, 100))
 
     # ---------- Print (evidência) ----------
-    def _print_mais_recente(self, spec):
+    # Prefixo curto o bastante pra sobreviver ao truncamento+hash que o
+    # Playwright aplica quando o nome combinado (arquivo + título do teste +
+    # nome do project) fica longo demais — ex.: "CT 3 - criar-contato-
+    # vinculado-conta" virou a pasta "CT 3 - criar-contato-vincu-d94c1-
+    # ntato-vinculado-a-uma-Conta-6--Contato" (hash "d94c1" no MEIO do nome,
+    # cortando o prefixo original bem antes do fim). Usar o nome completo
+    # como prefixo do glob nunca batia nesse caso — bug real encontrado
+    # rodando a pasta inteira da CIMED (Celso, 2026-08-16).
+    PREFIXO_PRINT_MAX = 20
+
+    def _print_mais_recente(self, spec, desde=None):
         # Cypress salva os screenshots numa pasta com o NOME do arquivo do
         # spec (ex.: "busca-com-filtro.cy.js"), em qualquer nível dentro de
         # cypress/screenshots. Playwright (outputDir: "./screenshots", ver
         # playwright.config.js) cria 1 pasta por teste, cujo nome começa com
         # o nome do arquivo do spec sem extensão seguido do slug do título do
         # teste (ex.: "CT 9 - converter-lead-cria-...-Convertido/") — por
-        # isso o glob é por PREFIXO, não pelo nome exato.
+        # isso o glob é por PREFIXO CURTO (ver PREFIXO_PRINT_MAX), não pelo
+        # nome exato nem pelo nome completo. `desde` (epoch, opcional): se
+        # informado, ao final prefere entre os candidatos o mais recente
+        # DEPOIS desse instante — evita pegar print de uma rodada anterior
+        # quando o prefixo curto colide entre specs (raro, mas possível).
         if not projeto.dir:
             return None
         base = spec.split("/")[-1]
@@ -2753,11 +2767,33 @@ class RunnerApp:
             # completa (.spec.js/.spec.ts) de uma vez, senão o prefixo nunca
             # bate com a pasta que o Playwright cria.
             nome_sem_ext = re.sub(r"\.spec\.(js|ts)$", "", base)
-            padrao = os.path.join(projeto.dir, "screenshots", f"{nome_sem_ext}*", "*.png")
+            prefixo = nome_sem_ext[:self.PREFIXO_PRINT_MAX]
+            # Nem todo projeto Playwright usa outputDir único em
+            # "./screenshots" (o padrão do projeto-modelo) — a Automação
+            # CIMED, por exemplo, define um outputDir POR TEMA
+            # ("./tests/<Tema>/screenshots", ver playwright.config.js), então
+            # o glob de nível único nunca batia e a evidência ficava sempre
+            # vazia (mesmo bug reportado 2026-08-16). Tenta o padrão único
+            # primeiro; se não achar nada, cai pro "**" procurando QUALQUER
+            # outputDir "screenshots" dentro da pasta de specs
+            # (projeto.e2e_dir), que cobre o caso por-tema sem varrer
+            # node_modules/etc.
+            padrao = os.path.join(projeto.dir, "screenshots", f"{prefixo}*", "*.png")
+            pngs = glob.glob(padrao)
+            if not pngs and projeto.e2e_dir:
+                padrao_aninhado = os.path.join(
+                    projeto.e2e_dir, "**", "screenshots", f"{prefixo}*", "*.png")
+                pngs = glob.glob(padrao_aninhado, recursive=True)
         else:
             padrao = os.path.join(projeto.dir, "cypress", "screenshots", "**", base, "*.png")
-        pngs = glob.glob(padrao, recursive=True)
-        return max(pngs, key=os.path.getmtime) if pngs else None
+            pngs = glob.glob(padrao, recursive=True)
+        if not pngs:
+            return None
+        if desde is not None:
+            pos_inicio = [p for p in pngs if os.path.getmtime(p) >= desde]
+            if pos_inicio:
+                pngs = pos_inicio
+        return max(pngs, key=os.path.getmtime)
 
     def _hover_specs(self, event):
         iid = self.tree.identify_row(event.y)
@@ -2859,9 +2895,9 @@ class RunnerApp:
         self.evid_sep.pack(side="bottom", fill="x", padx=10)
         self.evid_row.pack(**self._evid_row_pack_opts)
 
-    def _mostrar_print(self, spec):
+    def _mostrar_print(self, spec, desde=None):
         nome_spec = spec.split("/")[-1]
-        caminho = self._print_mais_recente(spec)
+        caminho = self._print_mais_recente(spec, desde=desde)
         if not caminho:
             self._print_atual = None
             self._preview_img = None
@@ -2911,11 +2947,11 @@ class RunnerApp:
             return None
         return pasta
 
-    def _arquivar_evidencia(self, spec, status):
+    def _arquivar_evidencia(self, spec, status, desde=None):
         """Copia o print mais recente do spec pra pasta de evidências do dia,
         com o status e o horário no nome (evita sobrescrever entre specs
         homônimos ou reexecuções do mesmo spec no mesmo dia)."""
-        origem = self._print_mais_recente(spec)
+        origem = self._print_mais_recente(spec, desde=desde)
         if not origem:
             return
         pasta = self._pasta_evidencias()
@@ -3942,8 +3978,8 @@ class RunnerApp:
                 tempo = self._formatar_tempo(time.time() - inicio) if inicio else None
                 self._set_status(spec, status, tempo=tempo)
                 if status in ("Passed", "Failed", "Skipped", "Error"):
-                    self._mostrar_print(spec)  # exibe a evidência do resultado
-                    self._arquivar_evidencia(spec, status)  # e guarda uma cópia por data
+                    self._mostrar_print(spec, desde=inicio)  # exibe a evidência do resultado
+                    self._arquivar_evidencia(spec, status, desde=inicio)  # e guarda uma cópia por data
                     _registrar_execucao(spec, status)  # histórico entre sessões (estatísticas na Home)
         elif msg[0] == "fim":
             _, p, f, s = msg
