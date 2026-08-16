@@ -292,6 +292,7 @@ def _eh_placeholder(valor):
     return bool(re.match(r"^TROCAR_.*_AQUI$", str(valor or "").strip()))
 
 
+
 def _carregar_jira_globais():
     """Lê os campos do Jira lembrados globalmente (ver CAMPOS_JIRA_GLOBAIS),
     preenchidos da última vez que o usuário salvou valores REAIS (não
@@ -489,10 +490,22 @@ ITENS_PROJETO_JIRA = ITENS_PROJETO_JIRA_CYPRESS
 # projetos reais passariam a ser considerados "incompletos" à toa). Só a
 # pasta-modelo Cypress mais nova (ver conversa) usa esse padrão de config por
 # ambiente (dev/qa/staging/prod), copiada quando existir, ignorada quando não
-# existir. Não tem equivalente Playwright ainda.
-ITENS_OPCIONAIS_COPIA_JIRA = (
+# existir.
+ITENS_OPCIONAIS_COPIA_JIRA_CYPRESS = (
     os.path.join("cypress", "environments"),
 )
+# CLAUDE.md (prompt do "Agente de QA + Playwright", pedido do Celso
+# 2026-08-08) — opcional pelo mesmo motivo acima: projetos Playwright mais
+# antigos ainda não têm esse arquivo.
+ITENS_OPCIONAIS_COPIA_JIRA_PLAYWRIGHT = (
+    "CLAUDE.md",
+)
+ITENS_OPCIONAIS_COPIA_JIRA_POR_FRAMEWORK = {
+    "cypress": ITENS_OPCIONAIS_COPIA_JIRA_CYPRESS,
+    "playwright": ITENS_OPCIONAIS_COPIA_JIRA_PLAYWRIGHT,
+}
+
+
 # Nunca copiar: dependências e artefatos gerados — pesados e/ou específicos
 # da máquina/execução de origem (node_modules é reinstalado via `npm install`
 # depois, ver _worker_jira) — e os próprios specs (*.cy.js/*.spec.js/*.spec.ts)
@@ -510,32 +523,27 @@ IGNORAR_COPIA_POR_FRAMEWORK = {
     "playwright": IGNORAR_COPIA_PLAYWRIGHT,
 }
 
-# Campos do formulário "Configurar projeto" (ver _janela_config_projeto), um
-# conjunto por framework — cada item é (chave, rótulo, mascarar, tipo).
+# Campos do formulário "Configuração do Projeto" (ver _janela_config_projeto),
+# um conjunto por framework — cada item é (chave, rótulo, mascarar, tipo).
 # tipo "config_js_baseurl" é especial: não é uma chave do JSON de env, e sim
 # o baseUrl dentro do cypress.config.js (lido/gravado via
 # _ler_base_url_config_js/_gravar_base_url_config_js); tipo "env" é uma
-# chave literal do arquivo de env (cypress.env.json ou env.json). Os campos
-# de Jira (JIRA_EMAIL/JIRA_API_TOKEN/JIRA_PROJECT_KEY) aparecem nos dois
-# frameworks — antes só davam pra editar direto no .json.
+# chave literal do arquivo de env (cypress.env.json ou env.json).
+# Só 3 campos (URL/Login/Senha), por pedido do Celso (2026-08-08) — os
+# demais (Security Token/TOTP Salesforce, credenciais do Jira) saíram desta
+# tela; continuam configuráveis só editando o env.json direto, ou (Jira) via
+# cache global quando já preenchido uma vez em outro projeto (ver
+# _aplicar_jira_globais_em_env).
 CAMPOS_CONFIG_POR_FRAMEWORK = {
     "cypress": (
-        ("__base_url__", "Base URL (cypress.config.js)", False, "config_js_baseurl"),
-        ("cpf", "CPF (cypress.env.json)", False, "env"),
+        ("__base_url__", "URL (cypress.config.js)", False, "config_js_baseurl"),
+        ("cpf", "Login (cypress.env.json)", False, "env"),
         ("senha", "Senha (cypress.env.json)", True, "env"),
-        ("JIRA_EMAIL", "E-mail do Jira", False, "env"),
-        ("JIRA_API_TOKEN", "Token da API do Jira", True, "env"),
-        ("JIRA_PROJECT_KEY", "Chave do projeto no Jira (ex.: SFQA)", False, "env"),
     ),
     "playwright": (
-        ("sfBaseUrl", "Base URL (env.json)", False, "env"),
-        ("sfUsername", "Usuário Salesforce (env.json)", False, "env"),
-        ("sfPassword", "Senha Salesforce (env.json)", True, "env"),
-        ("sfSecurityToken", "Security Token Salesforce (env.json)", True, "env"),
-        ("sfTotpSecret", "TOTP Secret / 2FA (env.json)", True, "env"),
-        ("JIRA_EMAIL", "E-mail do Jira", False, "env"),
-        ("JIRA_API_TOKEN", "Token da API do Jira", True, "env"),
-        ("JIRA_PROJECT_KEY", "Chave do projeto no Jira (ex.: SFQA)", False, "env"),
+        ("sfBaseUrl", "URL (env.json)", False, "env"),
+        ("sfUsername", "Login (env.json)", False, "env"),
+        ("sfPassword", "Senha (env.json)", True, "env"),
     ),
 }
 
@@ -961,20 +969,31 @@ EXTENSOES_SPEC = {
 }
 
 
+def _chave_ordem_natural(texto):
+    """Chave de ordenação 'natural' (numérica dentro do texto) em vez de
+    puramente alfabética — numa comparação de string pura "CT 10" vem antes
+    de "CT 2" (dígito a dígito), o que embaralhava a ordem de execução dos
+    specs/pastas numerados (CT N / N- Pasta). Pedido do Celso: execução deve
+    seguir o número em ordem crescente."""
+    return [int(parte) if parte.isdigit() else parte.lower()
+            for parte in re.split(r"(\d+)", texto)]
+
+
 def listar_specs():
     """Retorna caminhos relativos (com / ) de todos os specs do framework
-    ativo (ver projeto.framework), dentro de projeto.e2e_dir."""
+    ativo (ver projeto.framework), dentro de projeto.e2e_dir, em ordem
+    natural (numérica) por caminho — ver _chave_ordem_natural."""
     specs = []
     if not projeto.e2e_dir or not os.path.isdir(projeto.e2e_dir):
         return specs
     extensoes = EXTENSOES_SPEC.get(projeto.framework, (".cy.js",))
     for raiz, _dirs, arquivos in os.walk(projeto.e2e_dir):
-        for a in sorted(arquivos):
+        for a in sorted(arquivos, key=_chave_ordem_natural):
             if a.endswith(extensoes):
                 full = os.path.join(raiz, a)
                 rel = os.path.relpath(full, projeto.dir).replace("\\", "/")
                 specs.append(rel)
-    return sorted(specs)
+    return sorted(specs, key=_chave_ordem_natural)
 
 
 def _pasta_drafts_texto(pasta_projeto):
@@ -1461,10 +1480,9 @@ class RunnerApp:
                       bg_canvas=PALETA["header"]).grid(row=1, column=2, pady=(8, 0), padx=(0, 6))
         RoundedButton(header, text="Limpar", command=self._limpar_projeto,
                       icon=ICONE_VASSOURA, bg_canvas=PALETA["header"]).grid(row=1, column=3, pady=(8, 0))
-        # Preenche credenciais (cypress.env.json) e URLs de ambiente
-        # (cypress/environments/) do projeto atual direto pela UI — pra quem
+        # Preenche URL/Login/Senha do projeto atual direto pela UI — pra quem
         # só usa o Runner, sem precisar abrir o VSCode (ver _abrir_config_projeto).
-        RoundedButton(header, text="Configurar projeto", command=lambda: self._abrir_config_projeto(),
+        RoundedButton(header, text="Configuração do Projeto", command=lambda: self._abrir_config_projeto(),
                       bg_canvas=PALETA["header"]).grid(row=1, column=4, pady=(8, 0), padx=(6, 0))
         # Busca global (Ctrl+K) continua funcionando pelo atalho de teclado
         # (ver bind_all no __init__) — só o botão de clique foi retirado da
@@ -2400,12 +2418,10 @@ class RunnerApp:
     def _janela_config_projeto(self, pasta, framework, caminho_config_js, env_json):
         """Formulário (mesmo padrão de fonte/cor do resto do app via PALETA)
         pra configurar um projeto sem abrir o VSCode — os campos vêm de
-        CAMPOS_CONFIG_POR_FRAMEWORK, um por framework (Cypress: Base URL +
-        CPF/Senha; Playwright: Base URL/usuário/senha/token/TOTP do
-        Salesforce; ambos também trazem os campos do Jira, que antes só
-        davam pra editar na mão no .json). Usa PALETA (não uma paleta fixa
-        escura) — o formulário antigo aparecia escuro mesmo com o app no
-        tema Claro, bug reportado pelo Celso."""
+        CAMPOS_CONFIG_POR_FRAMEWORK, um por framework (só URL/Login/Senha,
+        ver comentário ali). Usa PALETA (não uma paleta fixa escura) — o
+        formulário antigo aparecia escuro mesmo com o app no tema Claro,
+        bug reportado pelo Celso."""
         cor_bg = PALETA["bg"]
         cor_card = PALETA["surface"]
         cor_texto = PALETA["texto"]
@@ -2577,7 +2593,7 @@ class RunnerApp:
         self.iid_por_spec.clear()
         self.spec_por_iid.clear()
         self.pastas_iids.clear()
-        self.pastas_ordem = []       # ordem alfabética das pastas (p/ filtro)
+        self.pastas_ordem = []       # ordem natural (numérica) das pastas (p/ filtro)
         self.specs_da_pasta = {}     # pasta_iid -> [specs] (p/ filtro)
         self.spec_inicio.clear()
         self.tempo_por_spec.clear()
@@ -2589,7 +2605,7 @@ class RunnerApp:
             pasta = _pasta_do_spec(spec)
             grupos.setdefault(pasta, []).append(spec)
 
-        for pasta in sorted(grupos):
+        for pasta in sorted(grupos, key=_chave_ordem_natural):
             # Rascunhos do Automation (/jira-automate) ficam em _drafts/ até
             # serem revisados e movidos manualmente pra outra pasta — marca
             # com 🆕 (pasta e specs) pra ficar óbvio que ainda não foi revisado.
@@ -3024,13 +3040,13 @@ class RunnerApp:
         decidido pelo que `origem` tem (Cypress ou Playwright) — copiar de um
         projeto Playwright gera um destino Playwright, e vice-versa. Levanta
         exceção em caso de falha (quem chama decide como reportar). Itens
-        opcionais (ITENS_OPCIONAIS_COPIA_JIRA, só Cypress por enquanto) são
-        copiados só se existirem na origem — diferente dos obrigatórios, a
-        ausência deles não é erro. Retorna o framework copiado, pra quem
-        chamou usar nas mensagens de log."""
+        opcionais (ITENS_OPCIONAIS_COPIA_JIRA_POR_FRAMEWORK) são copiados só
+        se existirem na origem — diferente dos obrigatórios, a ausência
+        deles não é erro. Retorna o framework copiado, pra quem chamou usar
+        nas mensagens de log."""
         framework = _detectar_framework(origem) or "cypress"
         itens = ITENS_PROJETO_JIRA_POR_FRAMEWORK.get(framework, ITENS_PROJETO_JIRA_CYPRESS)
-        opcionais = ITENS_OPCIONAIS_COPIA_JIRA if framework == "cypress" else ()
+        opcionais = ITENS_OPCIONAIS_COPIA_JIRA_POR_FRAMEWORK.get(framework, ())
         ignorar = IGNORAR_COPIA_POR_FRAMEWORK.get(framework, IGNORAR_COPIA_CYPRESS)
         for item in (*itens, *opcionais):
             src = os.path.join(origem, item)
@@ -3176,8 +3192,7 @@ class RunnerApp:
     def _dialogo_entrada_texto(self, titulo, explicacao, valor_inicial="", icone="📝"):
         """Diálogo genérico de 1 campo de texto (mesmo Card/PALETA usados no
         resto do app) — usado por templates de teste e outras entradas
-        simples. Reaproveita o padrão de _dialogo_pasta_jira sem duplicar a
-        janela do Xray (que tem texto/contexto próprios)."""
+        simples."""
         resultado = {"valor": None}
         cor_bg = PALETA["bg"]
         cor_card = PALETA["surface"]
@@ -3316,85 +3331,6 @@ class RunnerApp:
         janela.wait_window()
         return resultado["valor"]
 
-    def _dialogo_pasta_jira(self, valor_atual):
-        """Janela custom (mesmo Card usado no resto do app) pra pedir a pasta
-        do Xray — substitui o simpledialog padrão do Windows, que destoava
-        do resto do app. Usa PALETA (dinâmica) pra acompanhar o tema Claro/
-        Escuro ativo no momento — senão a telinha aparece escura mesmo com
-        o app no tema Claro (bug reportado pelo Celso)."""
-        resultado = {"valor": None}
-        cor_bg = PALETA["bg"]
-        cor_card = PALETA["surface"]
-        cor_texto = PALETA["texto"]
-        cor_muted = PALETA["muted"]
-        cor_borda = PALETA["borda"]
-
-        janela = tk.Toplevel(self.root)
-        janela.title("Pasta de testes no Jira (Xray)")
-        janela.configure(bg=cor_bg)
-        janela.transient(self.root)
-        janela.resizable(False, False)
-        largura, altura = int(480 * self.escala), int(360 * self.escala)
-        janela.geometry(f"{largura}x{altura}")
-        janela.grab_set()
-
-        margem = int(16 * self.escala)
-        card = Card(janela, bg_janela=cor_bg, bg_card=cor_card, borda=cor_borda, radius=16, respiro=1)
-        card.place(x=margem, y=margem, relwidth=1, relheight=1,
-                  width=-2 * margem, height=-2 * margem)
-        raiz = card.corpo
-
-        corpo = tk.Frame(raiz, bg=cor_card)
-        corpo.pack(fill="both", expand=True, padx=24, pady=24)
-
-        tk.Label(corpo, text="Pasta de testes no Jira (Xray)", bg=cor_card, fg=cor_texto,
-                 font=(FONTE_NEGRITO[0], 16, FONTE_NEGRITO[1])).pack(anchor="w")
-        tk.Label(corpo, bg=cor_card, fg=cor_muted, font=(FONTE, 11), justify="left",
-                 wraplength=largura - 2 * margem - 48,
-                 text="Informe em qual pasta do Test Repository (Xray) estão os testes "
-                      "desta demanda. O ID fica no final da URL do Xray, depois de "
-                      "\"selectedFolder=\".\n\n"
-                      "Deixe em branco para usar o filtro padrão (label \"Automação\")."
-                 ).pack(anchor="w", pady=(8, 16))
-
-        campo_frame = tk.Frame(corpo, bg=cor_card, highlightbackground=cor_borda,
-                               highlightcolor=PALETA["azul"], highlightthickness=1, bd=0)
-        campo_frame.pack(fill="x")
-        tk.Label(campo_frame, text="📁", bg=cor_card, fg=cor_muted,
-                 font=(FONTE, 11)).pack(side="left", padx=(10, 4), pady=10)
-        var_pasta = tk.StringVar(value=valor_atual)
-        entry = tk.Entry(campo_frame, textvariable=var_pasta, bg=cor_card, fg=cor_texto,
-                         insertbackground=cor_texto, relief="flat", bd=0, font=(FONTE, 11))
-        entry.pack(side="left", fill="x", expand=True, padx=(0, 10), pady=10)
-        entry.focus_set()
-
-        rodape = tk.Frame(corpo, bg=cor_card)
-        rodape.pack(fill="x", pady=(20, 0), side="bottom")
-
-        def confirmar(_e=None):
-            resultado["valor"] = var_pasta.get()
-            janela.destroy()
-
-        def cancelar():
-            resultado["valor"] = None
-            janela.destroy()
-
-        RoundedButton(rodape, text="OK", command=confirmar, bg=PALETA["azul"],
-                     bg_hover=PALETA["azul_hover"], fg="#ffffff", border=PALETA["azul"],
-                     bg_canvas=cor_card, pady=11, padx=22).pack(side="right")
-        RoundedButton(rodape, text="Cancelar", command=cancelar, bg=cor_card,
-                     bg_hover=cor_bg, fg=cor_muted, border=cor_borda,
-                     bg_canvas=cor_card, pady=11, padx=22).pack(side="right", padx=(0, 10))
-
-        janela.bind("<Return>", confirmar)
-        janela.protocol("WM_DELETE_WINDOW", cancelar)
-        janela.update_idletasks()
-        x = self.root.winfo_x() + (self.root.winfo_width() - largura) // 2
-        y = self.root.winfo_y() + (self.root.winfo_height() - altura) // 2
-        janela.geometry(f"+{max(x,0)}+{max(y,0)}")
-        janela.wait_window()
-        return resultado["valor"]
-
     # ---------- Busca global (Ctrl+K) ----------
     def _comandos_busca_global(self):
         """Ações fixas oferecidas na busca global — atalho pra quem já sabe
@@ -3414,7 +3350,7 @@ class RunnerApp:
             ("🔄  Recarregar specs", self._popular_specs),
             ("🔍  Criar Automação (buscar no Jira)", self._buscar_jira),
             ("📁  Abrir pasta de evidências", self._abrir_pasta_evidencias),
-            ("⚙️  Configurar projeto", lambda: self._abrir_config_projeto()),
+            ("⚙️  Configuração do Projeto", lambda: self._abrir_config_projeto()),
             ("🌓  Alternar tema Claro/Escuro", self._alternar_tema),
         ]
 
@@ -3537,48 +3473,6 @@ class RunnerApp:
         y = self.root.winfo_y() + int(80 * self.escala)
         janela.geometry(f"+{max(x, 0)}+{max(y, 0)}")
 
-    def _pedir_pasta_jira_teste(self, pasta_projeto):
-        """Pergunta a pasta do Test Repository do Xray a CADA busca do
-        Automation (pedido do Celso: a demanda nem sempre está no mesmo
-        lugar do Jira, ele quer escolher toda vez, não uma configuração fixa
-        escondida em outro lugar). Cole o ID da pasta (final da URL do
-        Xray, 'selectedFolder=...'); em branco = usa o filtro padrão (label
-        'Automação'). Grava no arquivo de env do projeto (cypress.env.json ou
-        env.json, conforme o framework detectado — ver _detectar_framework)
-        JIRA_FOLDER_ID só pra pré-preencher da próxima vez — sempre pergunta
-        de novo mesmo assim.
-        Retorna False se o usuário cancelou (quem chama deve abortar a busca
-        inteira, não seguir com o filtro padrão sem avisar — bug reportado
-        pelo Celso: cancelar aqui não podia ainda assim disparar a busca)."""
-        nome_env = "env.json" if _detectar_framework(pasta_projeto) == "playwright" else "cypress.env.json"
-        env_path = os.path.join(pasta_projeto, nome_env)
-        dados = {}
-        if os.path.isfile(env_path):
-            try:
-                with open(env_path, "r", encoding="utf-8") as f:
-                    dados = json.load(f)
-            except Exception:
-                logger.warning("Não consegui ler %s", env_path, exc_info=True)
-        atual = (dados.get("JIRA_FOLDER_ID") or "").strip()
-        novo = self._dialogo_pasta_jira(atual)
-        if novo is None:
-            return False  # cancelou — não mexe no arquivo nem segue com a busca
-        novo = novo.strip()
-        if novo == atual:
-            return True  # nada mudou, não precisa regravar
-        dados["JIRA_FOLDER_ID"] = novo
-        try:
-            with open(env_path, "w", encoding="utf-8") as f:
-                json.dump(dados, f, indent=2, ensure_ascii=False)
-                f.write("\n")
-            self._log(f"[jira] Pasta de testes (Xray) definida pra esta busca: "
-                      f"{novo or '(padrão — label Automação)'}\n")
-        except Exception:
-            logger.warning("Não consegui gravar JIRA_FOLDER_ID em %s", env_path, exc_info=True)
-            self._log(f"[jira] Não consegui salvar a pasta escolhida em {nome_env}.\n",
-                      nivel="warning")
-        return True
-
     def _buscar_jira(self):
         """Roda o Claude Code em modo não-interativo (`-p`) chamando o skill
         /jira-automate na pasta escolhida — busca chamados novos do Jira e
@@ -3623,8 +3517,6 @@ class RunnerApp:
         if preenchidos:
             self._log(f"[jira] Preenchi automaticamente {', '.join(sorted(preenchidos))} "
                       "com os valores já lembrados de outro projeto.\n", nivel="info")
-        if not self._pedir_pasta_jira_teste(escolha):
-            return  # cancelou a pasta do Xray — não dispara a busca
         # Snapshot dos rascunhos ANTES de rodar — comparado com o snapshot de
         # depois (ver _drenar_fila/"jira_fim") pra saber quantos são novos
         # desta busca, e mostrar isso pro usuário (ver _rascunhos_jira).
